@@ -35,10 +35,11 @@ The polling loop was previously embedded directly inside `runTemplateAction()` (
    - Updated parameter descriptions (`wait`, `timeout_s`, `action:"enqueue"`) in `src/tools/workflow-execute.ts` and regenerated `docs/tools/workflow-execution.mdx` via `npm run docs:gen`.
 
 3. **Unit Tests (`src/__tests__/tools/workflow-execute.test.ts`)**
-   - Added 3 unit tests verifying:
+   - Added 4 unit tests verifying:
      - `action:"enqueue"` with `wait: true` polling to `"completed"` with `outputs` and `text_outputs`.
      - `action:"enqueue"` with `wait: true` returning `isError: true` and `"failed"` when execution errors.
      - `action:"enqueue"` with `wait: true` returning non-cancelling `"timeout"` when `timeout_s` elapses.
+     - `action:"enqueue"` with `wait: true` aborting early with `isError: true` and `status: "lost"` after 3 consecutive `found: false` polls.
 
 ---
 
@@ -71,12 +72,13 @@ On **Windows** paths (e.g. `D:\USERFILES\ComfyUI\ComfyUI\custom_nodes\ComfyUI-Se
    - **JSON string escapes** (both single `"hello\n..."` and paired `"line1\nsecret-token-part-one-two-three\nline2"`) lack any Windows path anchor (`D:\`, UNC, `custom_nodes\`), so `isWindowsPathSegment()` returns `false` and standalone blobs remain redacted.
 
 3. **Unit Tests (`src/__tests__/comfyui/log-overredaction.test.ts`)**
-   - Added 5 tests covering:
+   - Added 6 tests covering:
      - Keeping Windows backslash custom-node traceback paths intact.
      - Keeping Windows backslash `IMPORT FAILED` pack paths intact.
      - Keeping JSON-escaped `\\` Windows paths intact.
      - Still redacting an unknown 28-char token embedded inside a Windows backslash path.
-     - Still redacting a JSON `\n` escape followed by a long hyphenated identifier.
+     - Still redacting a single JSON `\n` escape followed by a long hyphenated identifier.
+     - Still redacting paired JSON `\n...\n` escapes around a hyphenated secret (`"line1\nsecret-token-part-one-two-three\nline2"`).
 
 ---
 
@@ -134,8 +136,9 @@ When converting legacy UI workflows (e.g. `moss t2i.json`), `convertUiToApi()` e
 |---|---|---|
 | TypeScript build | `npm run build` (`tsc`) | Passed (0 errors) |
 | Locale completeness | `npm run i18n:check` | Passed (11 locales, 183 keys, 100%) |
-| Tool vocabulary guard | `npm run check:vocabulary` | Passed (1,954 files, 0 dead refs) |
+| Tool vocabulary guard | `npm run check:vocabulary` | Passed (1,955 files, 0 dead refs) |
 | Unknown-collapse gate | `npm run check:unknown-collapse` | Passed (0 sites) |
 | Vocabulary ledger check | `npm run vocab:export -- --check` | Passed (38 core, 96 panel, 160 dead) |
 | Docs MDX & link checks | `npm run check:docs-mdx` & `npm run check:docs-links` | Passed (314 MDX files, 315 pages) |
-| Full unit test suite | `npm run test:vitest` | **814 / 814 files passed (15,058 passed, 8 skipped)** |
+| Affected test suites (post-hardening `01f91402`) | `npx vitest run ...` (5 suites) | **162 / 162 passed** |
+| Full unit test suite (`4e1d7e3b`) | `npm run test:vitest` | **814 / 814 files passed (15,058 passed, 8 skipped)** |
