@@ -228,6 +228,23 @@ describe("enqueue_workflow — per-action dispatch", () => {
     expect(out.message).toContain("p-1");
   });
 
+  it('action:"enqueue" with wait:true aborts early with status:"lost" if prompt disappears from queue and history', async () => {
+    getJobStatusMock.mockResolvedValue({
+      running: false,
+      pending: false,
+      done: false,
+      found: false,
+      message: "Prompt p-1 not found in queue or history.",
+    });
+    const { handler } = capture();
+    const res = await handler({ action: "enqueue", workflow: GRAPH, wait: true, timeout_s: 300 });
+    expect(res.isError).toBe(true);
+    const out = JSON.parse(res.content[0].text);
+    expect(out.status).toBe("lost");
+    expect(out.message).toContain("not found");
+    expect(getJobStatusMock).toHaveBeenCalledTimes(3);
+  }, 10000);
+
   it('action:"rerun" reads history and re-enqueues the recorded graph', async () => {
     const { handler } = capture();
     const res = await handler({ action: "rerun", prompt_id: "src-1", inputs: { cfg: 9 } });

@@ -24,6 +24,8 @@ The polling loop was previously embedded directly inside `runTemplateAction()` (
      - Fetches execution outputs from `getHistory(promptId)` (logging a non-fatal warning via `logLabel` if history lookup fails).
      - Preserves `base` fields (`status`, `prompt_id`, `queue_remaining`, optional `rejected_outputs` / `source` / `overrides_applied`) and sets `status` to `"completed"` or `"failed"`.
      - Includes `outputs`, `text_outputs` (when present, e.g. from `ShowText|pysssss` or prompt enhancer nodes), and `error` (setting `isError: true` on failure).
+   - **On disappeared prompt (`status.found === false`)**:
+     - Allows up to 3 consecutive `found: false` polls (handling brief post-enqueue/history-commit lag), then aborts early with `isError: true` and `status: "lost"` instead of blocking until `timeout_s`.
    - **On timeout**:
      - Returns `status: "timeout"` without cancelling the queued or running ComfyUI prompt, with a message specifying the `prompt_id` for follow-up polling via `queue (action:"status")`.
 
@@ -60,23 +62,13 @@ On **Windows** paths (e.g. `D:\USERFILES\ComfyUI\ComfyUI\custom_nodes\ComfyUI-Se
 
 1. **Windows Path-Segment Guard (`src/comfyui/json-guard.ts`)**
    - Updated `redactOpaqueRun(run, offset, fullText)` to receive the match offset and source string from `String.prototype.replace`.
-   - Added `isWindowsPathSegment(run, offset, fullText)`:
-     ```ts
-     function isWindowsPathSegment(run: string, offset: number, fullText: string): boolean {
-       const prev = offset > 0 ? fullText[offset - 1] : "";
-       if (prev !== "\\") return false;
-       const next = offset + run.length < fullText.length ? fullText[offset + run.length] : "";
-       if (next === "\\") return true;
-       const before = fullText.slice(Math.max(0, offset - 32), offset);
-       return /(?:^|[/\\])custom_nodes\\+$/.test(before);
-     }
-     ```
+   - Added `isWindowsPathSegment(run, offset, fullText)` requiring a genuine Windows path anchor earlier in the same path token (drive letter `[A-Za-z]:\`, UNC prefix `\\server\`, or `custom_nodes\`) plus either a trailing `\` (interior directory segment) or direct `custom_nodes\` parent.
    - When `parts.length === 1`, `redactOpaqueRun` only lets `run` pass if **both** `isWindowsPathSegment(run, offset, fullText)` and `looksLikeWords(run, { mixed: 1 })` hold; otherwise it still returns `REDACTED`.
 
 2. **Security Invariants Preserved**
    - **Embedded secrets inside Windows paths** (e.g. `D:\...\custom_nodes\QNhK3xVmZp0RtLwYc7BdEf9Gs2Ju\x.py` or hex digests) still fail `looksLikeWords()` (`> MAX_WORD_CHUNK` or interleaved digits exceeding budget) and remain redacted.
    - **Configured tokens and labelled secrets** (`api_key=`, `Bearer ...`, `hf_...`) remain caught by passes 1, 2, and 2b before pass 3 runs.
-   - **JSON string escapes** (e.g. `"hello\nComfyUI-SeedVR2-VideoUpscaler-with-TensorRT"`) lack both a trailing `\` and a `custom_nodes\` prefix, so `isWindowsPathSegment()` returns `false` and standalone blobs remain redacted.
+   - **JSON string escapes** (both single `"hello\n..."` and paired `"line1\nsecret-token-part-one-two-three\nline2"`) lack any Windows path anchor (`D:\`, UNC, `custom_nodes\`), so `isWindowsPathSegment()` returns `false` and standalone blobs remain redacted.
 
 3. **Unit Tests (`src/__tests__/comfyui/log-overredaction.test.ts`)**
    - Added 5 tests covering:

@@ -467,12 +467,21 @@ function isWindowsPathSegment(run: string, offset: number, fullText: string): bo
   const prev = offset > 0 ? fullText[offset - 1] : "";
   if (prev !== "\\") return false;
   const next = offset + run.length < fullText.length ? fullText[offset + run.length] : "";
-  // Directory segment inside `...\<segment>\...` (raw `\` or JSON-escaped `\\`).
-  // Requiring a trailing `\` prevents JSON escapes like `"\nLong-Hyphenated-String"` from matching.
+  // Require a genuine Windows path anchor earlier in the same path token (drive
+  // letter `D:\`, UNC `\\server\`, or `custom_nodes\`) so JSON escape pairs like
+  // `"line1\nsecret-token-part-one-two-three\nline2"` can never spoof a path.
+  const linePrefix = fullText.slice(Math.max(0, offset - 256), offset);
+  const tokenMatch = linePrefix.match(/[^\s"'<>|]+$/);
+  const pathPrefix = tokenMatch ? tokenMatch[0] : "";
+  const hasWindowsAnchor =
+    /(?:^|[^A-Za-z0-9])[A-Za-z]:\\/.test(pathPrefix) ||
+    /(?:^|[/\\])custom_nodes\\+$/.test(pathPrefix) ||
+    /^\\\\[A-Za-z0-9._-]+\\/.test(pathPrefix);
+  if (!hasWindowsAnchor) return false;
+  // Directory segment inside `...\<segment>\...` (raw `\` or JSON-escaped `\\`),
+  // or terminal pack segment directly under `custom_nodes\`.
   if (next === "\\") return true;
-  // Terminal pack segment directly under `custom_nodes\` (e.g. `...\custom_nodes\ComfyUI-Long-Pack`).
-  const before = fullText.slice(Math.max(0, offset - 32), offset);
-  return /(?:^|[/\\])custom_nodes\\+$/.test(before);
+  return /(?:^|[/\\])custom_nodes\\+$/.test(pathPrefix);
 }
 
 function redactOpaqueRun(run: string, offset: number, fullText: string): string {

@@ -124,6 +124,13 @@ describe("credential shapes are still redacted (#1223)", () => {
     expect(out).toContain("redacted");
   });
 
+  it("does not mistake paired JSON \\n escapes around a hyphenated secret for a Windows path", () => {
+    const secret = "secret-token-part-one-two-three";
+    const out = one(`"line1\\n${secret}\\nline2"`);
+    expect(out).not.toContain(secret);
+    expect(out).toContain("redacted");
+  });
+
   // SEPARATED blobs — the ones that actually exercise the per-part word test.
   //
   // Found by mutation: making the word test return `true` unconditionally killed
