@@ -181,6 +181,9 @@ export async function validateWorkflow(
 
     // 2d. Check every combo (dropdown) value against objectInfo's valid options
     checkComboValues(nodeId, classType, node.inputs, issues, objectInfo);
+
+    // 2e. Check numeric widget bounds against objectInfo's min/max metadata
+    checkNumericWidgetBounds(nodeId, classType, node.inputs, issues, objectInfo);
   }
 
   // 3. Check for cycles (basic: no self-references)
@@ -321,5 +324,88 @@ function checkComboValues(
       value,
       message: `"${inputName}" = "${value}" is not in the list of valid options (value_not_in_list).${hint}`,
     });
+  }
+}
+
+/**
+ * Check literal numeric widget values (INT / FLOAT) against /object_info's
+ * declared `min` / `max` bounds and integer constraint. Catches out-of-range
+ * parameters and UI→API positional widget-shift corruption (e.g. a seed value
+ * landing on `temperature` where max=2) before ComfyUI rejects /prompt.
+ */
+function checkNumericWidgetBounds(
+  nodeId: string,
+  classType: string,
+  inputs: Record<string, unknown>,
+  issues: ValidationIssue[],
+  objectInfo: ObjectInfo,
+): void {
+  const nodeDef = objectInfo[classType];
+  if (!nodeDef) return;
+
+  const allInputDefs: Record<string, NodeInputSpec> = {
+    ...nodeDef.input?.required,
+    ...nodeDef.input?.optional,
+  };
+
+  for (const [inputName, inputSpec] of Object.entries(allInputDefs)) {
+    if (!Array.isArray(inputSpec)) continue;
+    const cfg =
+      inputSpec[1] && typeof inputSpec[1] === "object" && !Array.isArray(inputSpec[1])
+        ? (inputSpec[1] as { min?: unknown; max?: unknown; widgetType?: unknown })
+        : undefined;
+    const rawType = typeof cfg?.widgetType === "string" ? cfg.widgetType : inputSpec[0];
+    if (typeof rawType !== "string") continue;
+    const parts = rawType.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length === 0 || !parts.every((p) => p === "INT" || p === "FLOAT")) continue;
+
+    if (!(inputName in inputs)) continue;
+    const value = inputs[inputName];
+    // Skip graph connections ([sourceId, outIdx]) and non-number placeholders.
+    if (Array.isArray(value) || typeof value !== "number") continue;
+
+    if (!Number.isFinite(value)) {
+      issues.push({
+        severity: "error",
+        node_id: nodeId,
+        node_type: classType,
+        kind: "value_out_of_range",
+        input: inputName,
+        value: String(value),
+        message: `"${inputName}" = ${String(value)} is not a finite number (value_out_of_range).`,
+      });
+      continue;
+    }
+
+    const min = typeof cfg?.min === "number" ? cfg.min : undefined;
+    const max = typeof cfg?.max === "number" ? cfg.max : undefined;
+    // Many workflows serialize -1 on seed widgets as a randomize sentinel.
+    const isRandomSeedSentinel = inputName.toLowerCase().includes("seed") && value === -1;
+
+    if (!isRandomSeedSentinel && ((min !== undefined && value < min) || (max !== undefined && value > max))) {
+      issues.push({
+        severity: "error",
+        node_id: nodeId,
+        node_type: classType,
+        kind: "value_out_of_range",
+        input: inputName,
+        value: String(value),
+        message: `"${inputName}" = ${value} is outside schema bounds [${min ?? "-∞"}..${max ?? "+∞"}] (value_out_of_range — check for shifted widget inputs).`,
+      });
+      continue;
+    }
+
+    const intOnly = parts.includes("INT") && !parts.includes("FLOAT");
+    if (intOnly && !Number.isInteger(value)) {
+      issues.push({
+        severity: "error",
+        node_id: nodeId,
+        node_type: classType,
+        kind: "value_out_of_range",
+        input: inputName,
+        value: String(value),
+        message: `"${inputName}" = ${value} is not an integer (expected INT).`,
+      });
+    }
   }
 }

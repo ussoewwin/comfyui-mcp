@@ -2977,6 +2977,7 @@ export function convertUiToApi(
     // strength=4, the obsolete value) — so the drift guard defaults them too, not
     // just the trailing top-level widgets.
     const nestedKeysFromDynamic: string[] = [];
+    const skippedActionValues: unknown[] = [];
     for (let nameIdx = 0; nameIdx < widgetNames.length; nameIdx++) {
       const name = widgetNames[nameIdx];
       const spec =
@@ -3002,6 +3003,7 @@ export function convertUiToApi(
       // makes that recoverable, and matches the #361 rule that every place the
       // converted graph differs from the source is named.
       for (const v of skippedHere) {
+        skippedActionValues.push(v);
         warnings.push(
           `Node ${nodeId} (${classType}): skipped serialized value ${JSON.stringify(v)} ` +
             `before widget "${name}" — it is a frontend-only action button that /object_info ` +
@@ -3357,6 +3359,41 @@ export function convertUiToApi(
           .map((v) => JSON.stringify(v))
           .join(", ")}), and this node has a forceInput-only input. That is the signature of a workflow saved before ComfyUI's widget/input unification, whose widgets_values kept a placeholder slot for such an input — in which case EVERY widget on this node is reading one position early. A saved row cannot distinguish that from a node that simply serializes an extra value, so the values above are reported rather than guessed at. Open and re-save this workflow in ComfyUI to normalize it, then check this node's values.`,
       );
+    }
+
+    // Surface concrete alignment evidence when skipping an action-like entry
+    // left a numeric widget outside its declared [min..max] while a skipped
+    // value actually fits that widget's bounds.
+    if (skippedActionValues.length > 0) {
+      for (const name of widgetNames) {
+        const val = inputs[name];
+        if (typeof val !== "number" || !Number.isFinite(val)) continue;
+        const sp =
+          (def.input?.required as Record<string, unknown> | undefined)?.[name] ??
+          (def.input?.optional as Record<string, unknown> | undefined)?.[name];
+        const parts = numericOrBooleanParts(sp);
+        if (!parts || (!parts.includes("INT") && !parts.includes("FLOAT"))) continue;
+        const cfg =
+          Array.isArray(sp) && sp[1] && typeof sp[1] === "object" && !Array.isArray(sp[1])
+            ? (sp[1] as { min?: unknown; max?: unknown })
+            : undefined;
+        const min = typeof cfg?.min === "number" ? cfg.min : undefined;
+        const max = typeof cfg?.max === "number" ? cfg.max : undefined;
+        const outOfBounds =
+          (min !== undefined && val < min) || (max !== undefined && val > max);
+        if (!outOfBounds) continue;
+        const matchingSkipped = skippedActionValues.find((sv) => {
+          if (typeof sv !== "number" || !Number.isFinite(sv)) return false;
+          if (min !== undefined && sv < min) return false;
+          if (max !== undefined && sv > max) return false;
+          return parts.includes("FLOAT") || Number.isInteger(sv);
+        });
+        if (matchingSkipped !== undefined) {
+          warnings.push(
+            `Node ${nodeId} (${classType}): input "${name}" = ${val} is outside schema bounds [${min ?? "-∞"}..${max ?? "+∞"}], while skipped value ${JSON.stringify(matchingSkipped)} fits — widget values are likely shifted.`,
+          );
+        }
+      }
     }
     }
 

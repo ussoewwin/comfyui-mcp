@@ -17,6 +17,7 @@ import { logger } from "../utils/logger.js";
 import { runWorkflowUrlAction } from "./workflow-url.js";
 import { templateSchemaAction } from "./template-schema.js";
 import { runTemplateAction } from "./run-template.js";
+import { waitForPromptCompletion } from "../services/prompt-waiter.js";
 
 /**
  * The five ENQUEUE ENTRY POINTS collapsed into one action-parameterized
@@ -58,7 +59,7 @@ export function registerWorkflowExecuteTools(server: McpServer): void {
   server.tool(
     "enqueue_workflow",
     "Submit work to the ComfyUI execution queue — the primary way an agent starts a render. Driven by the `action` parameter:\n" +
-      '- action:"enqueue" — Submit an API-format workflow you are already holding (one you built with create_workflow, loaded with get_workflow, or edited with create_workflow action:"modify"). Returns immediately with the prompt_id and queue position; does NOT wait for completion. Seed values in the workflow are used EXACTLY as supplied — they are NOT re-randomized, so a run is reproducible by resubmitting the same workflow (for a fresh-seed re-run of a past job, use action:"rerun"). `workflow` is required. Use queue (action:"status") to check progress later, or get_history (action:"list") to retrieve results and images after completion.\n' +
+      '- action:"enqueue" — Submit an API-format workflow you are already holding (one you built with create_workflow, loaded with get_workflow, or edited with create_workflow action:"modify"). By default returns immediately with the prompt_id and queue position; pass wait:true (and optional timeout_s) to block until the job completes and return its outputs. Seed values in the workflow are used EXACTLY as supplied — they are NOT re-randomized, so a run is reproducible by resubmitting the same workflow (for a fresh-seed re-run of a past job, use action:"rerun"). `workflow` is required. Use queue (action:"status") to check progress later, or get_history (action:"list") to retrieve results and images after completion.\n' +
       '- action:"rerun" — Re-run the workflow behind a PREVIOUS generation. Retrieves the prompt graph from execution history (by `prompt_id`, or the most recent run when omitted — chosen by ComfyUI\'s queue number, same logic as get_history) and re-enqueues it, optionally applying `inputs` overrides. Seeds are re-randomized (within each node\'s declared range) unless disable_random_seed is set or the seed is pinned via `inputs`. Returns the new prompt_id and the source prompt_id it came from. Clear error if no matching history exists. To re-run from a registered ASSET instead of history, use generate_image (action:"regenerate").\n' +
       '- action:"run_url" — Read (and optionally execute) a SHARED workflow from a URL. Fetches the workflow JSON, accepts API-format prompt graphs or UI-format exports (UI is auto-converted via the same converter as get_workflow), validates it, and summarizes it. Supports raw .json links and GitHub blob/raw URLs (blob is normalized to raw); other share hosts that need a site API return a clear \'paste the raw JSON URL\' error. The fetch is bounded (http/https only, timeout + size cap, loopback/private/metadata IPs rejected to prevent SSRF). READ-ONLY unless run=true; when run=true it enqueues the workflow (applying optional `inputs` overrides) and returns the prompt_id. `url` is required.\n' +
       '- action:"template_schema" — Get a template\'s OVERRIDABLE run-time parameters (its \'slots\') BEFORE running it. Pass a bundled pack name (from list_packs action:"list") or a custom-node-contributed workflow template name (from list_packs action:"list_templates") as `template`. Returns `slots` — the meaningful knobs: positive/negative prompt, seed, steps, cfg, sampler/scheduler, width/height, checkpoint/LoRA/model files, denoise, batch_size, input image — plus `other_slots` (every remaining overridable widget), each with a stable key "<nodeId>.<widget_name>", semantic role, type, current value, and min/max/options where the node schema is known. Read-only. Feed the keys DIRECTLY into action:"run_template"\'s `overrides` (same convention) for a schema→run round-trip.\n' +
@@ -67,7 +68,7 @@ export function registerWorkflowExecuteTools(server: McpServer): void {
       action: z
         .enum(ENQUEUE_ACTIONS)
         .describe(
-          'Which enqueue entry point to use. action:"enqueue" requires `workflow`; action:"rerun" takes an optional `prompt_id` (+ `inputs`); action:"run_url" requires `url` (+ `run`/`inputs`); action:"template_schema" and action:"run_template" require `template`; with action:"run_template" you may also pass `overrides`/`wait`/`timeout_s`.',
+          'Which enqueue entry point to use. action:"enqueue" requires `workflow` (+ optional `wait`/`timeout_s`); action:"rerun" takes an optional `prompt_id` (+ `inputs`); action:"run_url" requires `url` (+ `run`/`inputs`); action:"template_schema" and action:"run_template" require `template`; with action:"run_template" you may also pass `overrides`/`wait`/`timeout_s`.',
         ),
       workflow: z
         .record(z.string(), z.any())
@@ -124,14 +125,14 @@ export function registerWorkflowExecuteTools(server: McpServer): void {
         .boolean()
         .optional()
         .describe(
-          'action:"run_template" — block until the job completes and return its outputs. Default false: return {prompt_id} immediately.',
+          'action:"enqueue" and action:"run_template" — block until the job completes and return its outputs. Default false: return {prompt_id} immediately.',
         ),
       timeout_s: z
         .number()
         .positive()
         .optional()
         .describe(
-          'action:"run_template" — max seconds to wait when wait:true (default 300). On timeout the job keeps running; poll queue (action:"status").',
+          'action:"enqueue" and action:"run_template" — max seconds to wait when wait:true (default 300). On timeout the job keeps running; poll queue (action:"status").',
         ),
     },
     async (args) => {
@@ -185,24 +186,31 @@ export function registerWorkflowExecuteTools(server: McpServer): void {
               });
             }
 
+            const base = {
+              status: "enqueued",
+              prompt_id: result.prompt_id,
+              queue_remaining: result.queue_remaining,
+              // #1037 — a 200 from /prompt does not mean every output was accepted;
+              // ComfyUI queues the branches that validate and reports the rest.
+              ...(result.rejectedOutputs
+                ? { rejected_outputs: result.rejectedOutputs }
+                : {}),
+            };
+
+            if (args.wait) {
+              return await waitForPromptCompletion({
+                promptId: result.prompt_id,
+                base,
+                timeoutS: args.timeout_s,
+                logLabel: 'enqueue_workflow (action:"enqueue")',
+              });
+            }
+
             return {
               content: [
                 {
                   type: "text" as const,
-                  text: JSON.stringify(
-                    {
-                      status: "enqueued",
-                      prompt_id: result.prompt_id,
-                      queue_remaining: result.queue_remaining,
-                      // #1037 — a 200 from /prompt does not mean every output was accepted;
-                      // ComfyUI queues the branches that validate and reports the rest.
-                      ...(result.rejectedOutputs
-                        ? { rejected_outputs: result.rejectedOutputs }
-                        : {}),
-                    },
-                    null,
-                    2,
-                  ),
+                  text: JSON.stringify(base, null, 2),
                 },
               ],
             };

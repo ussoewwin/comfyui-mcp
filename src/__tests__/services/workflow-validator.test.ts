@@ -393,3 +393,154 @@ describe("validateWorkflow -- partial denoise over an empty latent reaches the c
     expect(r.health).toBeUndefined();
   });
 });
+
+describe("validateWorkflow — numeric widget bounds and UI shift detection", () => {
+  const MOSS_OBJECT_INFO = {
+    HSWQMossImagePromptEnhancer: {
+      input: {
+        required: {
+          clip: ["CLIP"],
+          prompt: ["STRING", { forceInput: true }],
+          seed: ["INT", { default: 0, min: 0, max: 18446744073709552000 }],
+          temperature: ["FLOAT", { default: 0.7, min: 0.01, max: 2 }],
+          top_k: ["INT", { default: 64, min: 0, max: 1000 }],
+        },
+      },
+      input_order: {
+        required: ["clip", "prompt", "seed", "temperature", "top_k"],
+      },
+      output: ["CONDITIONING", "STRING"],
+      output_node: true,
+    },
+    CLIPLoader: {
+      input: { required: { clip_name: [["qwen.safetensors"], {}], type: [["moss_image"], {}] } },
+      output: ["CLIP"],
+    },
+  } as const;
+
+  beforeEach(() => {
+    getObjectInfoMock.mockResolvedValue(MOSS_OBJECT_INFO);
+  });
+
+  it("flags an out-of-bounds FLOAT/INT widget (e.g. shifted seed landing on temperature)", async () => {
+    const r = await validateWorkflow(
+      wf({
+        "1": { class_type: "CLIPLoader", inputs: { clip_name: "qwen.safetensors", type: "moss_image" } },
+        "55": {
+          class_type: "HSWQMossImagePromptEnhancer",
+          inputs: {
+            clip: ["1", 0],
+            prompt: "three rabbits",
+            seed: 0,
+            temperature: 88473307084727,
+            top_k: 64,
+          },
+        },
+      }),
+      { health: false },
+    );
+    expect(r.valid).toBe(false);
+    const err = r.issues.find((i) => i.node_id === "55" && i.kind === "value_out_of_range");
+    expect(err).toMatchObject({
+      severity: "error",
+      input: "temperature",
+      value: "88473307084727",
+    });
+    expect(err?.message).toContain("[0.01..2]");
+  });
+
+  it("flags a non-integer value on an INT widget", async () => {
+    const r = await validateWorkflow(
+      wf({
+        "1": { class_type: "CLIPLoader", inputs: { clip_name: "qwen.safetensors", type: "moss_image" } },
+        "55": {
+          class_type: "HSWQMossImagePromptEnhancer",
+          inputs: {
+            clip: ["1", 0],
+            prompt: "three rabbits",
+            seed: 42,
+            temperature: 0.7,
+            top_k: 0.7,
+          },
+        },
+      }),
+      { health: false },
+    );
+    expect(r.valid).toBe(false);
+    expect(r.issues).toContainEqual(
+      expect.objectContaining({
+        severity: "error",
+        node_id: "55",
+        kind: "value_out_of_range",
+        input: "top_k",
+      }),
+    );
+  });
+
+  it("permits -1 as a randomize sentinel on seed widgets", async () => {
+    const r = await validateWorkflow(
+      wf({
+        "1": { class_type: "CLIPLoader", inputs: { clip_name: "qwen.safetensors", type: "moss_image" } },
+        "55": {
+          class_type: "HSWQMossImagePromptEnhancer",
+          inputs: {
+            clip: ["1", 0],
+            prompt: "three rabbits",
+            seed: -1,
+            temperature: 0.7,
+            top_k: 64,
+          },
+        },
+      }),
+      { health: false },
+    );
+    expect(r.valid).toBe(true);
+    expect(r.issues.filter((i) => i.kind === "value_out_of_range")).toHaveLength(0);
+  });
+
+  it("emits a widget-shift alignment warning during UI→API conversion when a skipped value fits the out-of-bounds slot", async () => {
+    const ui = {
+      nodes: [
+        {
+          id: 1,
+          type: "CLIPLoader",
+          mode: 0,
+          inputs: [],
+          outputs: [{ name: "CLIP", type: "CLIP", links: [1] }],
+          widgets_values: ["qwen.safetensors", "moss_image"],
+        },
+        {
+          id: 55,
+          type: "HSWQMossImagePromptEnhancer",
+          mode: 0,
+          inputs: [
+            { name: "clip", type: "CLIP", link: 1 },
+            { name: "prompt", type: "STRING", widget: { name: "prompt" }, link: 2 },
+          ],
+          outputs: [],
+          widgets_values: [0, 88473307084727, 0.7, 64],
+        },
+      ],
+      links: [
+        [1, 1, 0, 55, 0, "CLIP"],
+        [2, 1, 0, 55, 1, "STRING"],
+      ],
+    } as unknown as WorkflowJSON;
+
+    const r = await validateWorkflow(ui, { health: false });
+    expect(r.valid).toBe(false);
+    expect(r.issues).toContainEqual(
+      expect.objectContaining({
+        severity: "error",
+        node_id: "55",
+        kind: "value_out_of_range",
+        input: "temperature",
+      }),
+    );
+    const shiftWarn = r.issues.find(
+      (i) => i.severity === "warning" && i.message.includes("likely shifted"),
+    );
+    expect(shiftWarn?.message).toContain('"temperature" = 88473307084727');
+    expect(shiftWarn?.message).toContain("0.7");
+  });
+});

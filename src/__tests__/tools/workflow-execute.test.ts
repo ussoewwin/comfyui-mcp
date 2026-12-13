@@ -32,6 +32,11 @@ vi.mock("../../comfyui/client.js", () => ({
   backfillObjectInfo: async () => ({}),
 }));
 
+const getJobStatusMock = vi.fn();
+vi.mock("../../services/queue-manager.js", () => ({
+  getJobStatus: (...a: unknown[]) => getJobStatusMock(...a),
+}));
+
 vi.mock("../../services/generation-tracker.js", () => ({
   getTracker: () => ({
     fileHasher: {},
@@ -168,6 +173,59 @@ describe("enqueue_workflow — per-action dispatch", () => {
       status: "enqueued",
       prompt_id: "p-1",
     });
+  });
+
+  it('action:"enqueue" with wait:true polls to completion and returns outputs', async () => {
+    getJobStatusMock
+      .mockResolvedValueOnce({ running: true, pending: false, done: false })
+      .mockResolvedValueOnce({
+        running: false,
+        pending: false,
+        done: true,
+        text_outputs: [{ node_id: "57", text: ["expanded caption"] }],
+      });
+    getHistoryMock.mockResolvedValueOnce({
+      "p-1": {
+        outputs: { "9": { images: [{ filename: "rabbit.png", type: "output" }] } },
+      },
+    } as never);
+
+    const { handler } = capture();
+    const res = await handler({ action: "enqueue", workflow: GRAPH, wait: true, timeout_s: 30 });
+    expect(res.isError).toBeUndefined();
+    const out = JSON.parse(res.content[0].text);
+    expect(out.status).toBe("completed");
+    expect(out.prompt_id).toBe("p-1");
+    expect(out.outputs["9"].images[0].filename).toBe("rabbit.png");
+    expect(out.text_outputs).toEqual([{ node_id: "57", text: ["expanded caption"] }]);
+  });
+
+  it('action:"enqueue" with wait:true returns isError:true when execution fails', async () => {
+    getJobStatusMock.mockResolvedValueOnce({
+      running: false,
+      pending: false,
+      done: true,
+      error: { node_id: "39", node_type: "CLIPLoader", exception_message: "boom" },
+    });
+    getHistoryMock.mockResolvedValueOnce({ "p-1": { outputs: {} } } as never);
+
+    const { handler } = capture();
+    const res = await handler({ action: "enqueue", workflow: GRAPH, wait: true, timeout_s: 30 });
+    expect(res.isError).toBe(true);
+    const out = JSON.parse(res.content[0].text);
+    expect(out.status).toBe("failed");
+    expect(out.error.node_id).toBe("39");
+  });
+
+  it('action:"enqueue" with wait:true reports non-cancelling timeout when timeout_s elapses', async () => {
+    getJobStatusMock.mockResolvedValue({ running: true, pending: false, done: false });
+    const { handler } = capture();
+    const res = await handler({ action: "enqueue", workflow: GRAPH, wait: true, timeout_s: 0.001 });
+    expect(res.isError).toBeUndefined();
+    const out = JSON.parse(res.content[0].text);
+    expect(out.status).toBe("timeout");
+    expect(out.message).toContain("NOT cancelled");
+    expect(out.message).toContain("p-1");
   });
 
   it('action:"rerun" reads history and re-enqueues the recorded graph', async () => {

@@ -3,19 +3,17 @@ import { resolvePackWorkflowFile, enumeratePacks } from "./skills-access.js";
 import { loadServerTemplate } from "./template-schema.js";
 import { enqueueWorkflow } from "../services/workflow-executor.js";
 import { modifyWorkflow, type ModifyOperation } from "../services/workflow-composer.js";
+import { waitForPromptCompletion } from "../services/prompt-waiter.js";
 import {
   isUiFormat,
   isApiFormat,
   isLinkRef,
   convertUiToApi,
 } from "../services/workflow-converter.js";
-import { getJobStatus } from "../services/queue-manager.js";
-import { getObjectInfo, getHistory } from "../comfyui/client.js";
+import { getObjectInfo } from "../comfyui/client.js";
 import type { WorkflowJSON } from "../comfyui/types.js";
 import { ValidationError } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /** Rank pack names by similarity to the query for the not-found error. */
 function nearMatches(query: string, names: string[]): string[] {
@@ -213,63 +211,10 @@ export async function runTemplateAction(args: {
   }
 
   // 4. Minimal wait: poll the job-status service until done or timeout.
-  //    (Kept deliberately simple — for a bare enqueue, use
-  //    enqueue_workflow action:"enqueue" and poll queue action:"status"
-  //    yourself.)
-  const timeoutMs = (args.timeout_s ?? 300) * 1000;
-  const start = Date.now();
-  for (;;) {
-    const status = await getJobStatus(result.prompt_id);
-    if (status.done) {
-      let outputs: unknown = null;
-      try {
-        const history = await getHistory(result.prompt_id);
-        outputs = history[result.prompt_id]?.outputs ?? null;
-      } catch (err) {
-        logger.warn('enqueue_workflow (action:"run_template"): could not fetch outputs from history', {
-          prompt_id: result.prompt_id,
-          error: err instanceof Error ? err.message : err,
-        });
-      }
-      const failed = Boolean(status.error);
-      return {
-        ...(failed ? { isError: true } : {}),
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify(
-              {
-                ...base,
-                status: failed ? "failed" : "completed",
-                ...(status.error ? { error: status.error } : {}),
-                ...(status.text_outputs ? { text_outputs: status.text_outputs } : {}),
-                outputs,
-              },
-              null,
-              2,
-            ),
-          },
-        ],
-      };
-    }
-    if (Date.now() - start >= timeoutMs) {
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify(
-              {
-                ...base,
-                status: "timeout",
-                message: `Job still ${status.running ? "running" : "pending"} after ${args.timeout_s ?? 300}s — it was NOT cancelled. Poll queue (action:"status") with prompt_id "${result.prompt_id}" for completion.`,
-              },
-              null,
-              2,
-            ),
-          },
-        ],
-      };
-    }
-    await sleep(1500);
-  }
+  return await waitForPromptCompletion({
+    promptId: result.prompt_id,
+    base,
+    timeoutS: args.timeout_s,
+    logLabel: 'enqueue_workflow (action:"run_template")',
+  });
 }
