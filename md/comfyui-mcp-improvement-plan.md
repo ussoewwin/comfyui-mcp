@@ -12,22 +12,22 @@ While the full pipeline succeeded, six concrete gaps and friction points were ob
 
 | # | Area | Impact | Effort | Status | Target Files / Modules |
 |---|---|---|---|---|---|
-| 1 | `run_template` parity with `template_schema` (`server-template:*`) | High | Low | **Implemented (`ce9622b7`)** | `src/tools/template-schema.ts`, `src/tools/run-template.ts`, `src/tools/workflow-execute.ts` |
-| 2 | `wait` / `timeout_s` support on `enqueue_workflow (action:"enqueue")` | High | Low–Medium | Planned | `src/tools/workflow-execute.ts`, `src/services/workflow-executor.ts`, `src/services/queue-manager.ts` |
-| 3 | Preserve `custom_nodes/<pack>` names in `get_system_stats (action:"logs")` redaction | High | Low | Planned | Log redaction helper / `src/tools/` & `src/comfyui/` |
-| 4 | Range & type validation for suspected widget-shift in `validate` / `strip` | Medium | Medium | Planned | `src/services/workflow-converter.ts`, workflow validator |
+| 1 | `action:"run_template"` parity with `action:"template_schema"` (`server-template:*`) | High | Low | **Implemented (`ce9622b7`)** | `src/tools/template-schema.ts`, `src/tools/run-template.ts`, `src/tools/workflow-execute.ts` |
+| 2 | `wait` / `timeout_s` support on `enqueue_workflow (action:"enqueue")` | High | Low–Medium | **Implemented** | `src/tools/workflow-execute.ts`, `src/services/prompt-waiter.ts`, `src/tools/run-template.ts` |
+| 3 | Preserve `custom_nodes/<pack>` names in `get_system_stats (action:"logs")` redaction | High | Low | **Implemented** | `src/comfyui/json-guard.ts` |
+| 4 | Range & type validation for suspected widget-shift in `validate` / `strip` | Medium | Medium | **Implemented** | `src/services/workflow-converter.ts`, `src/services/workflow-validator.ts` |
 | 5 | `moss-image` family skill & pack documentation | Medium | Low | Planned | `plugin/skills/`, `packs/` |
 | 6 | Fallback warning visibility & canonical local output path reporting | Low–Medium | Low–Medium | Planned | `src/tools/image-tools` / `src/tools/history` / `queue-manager.ts` |
 
 ---
 
-## 1. Unify `template_schema` and `run_template` Template Resolution
+## 1. Unify `action:"template_schema"` and `action:"run_template"` Template Resolution
 
 ### Observed Behavior
 - `list_packs (action:"list_templates")` returned `"moss t2i"` under `ComfyUI-HSWQ-Loader-and-Tools`.
 - `enqueue_workflow (action:"template_schema", template:"moss t2i")` succeeded, resolved `source: "server-template:ComfyUI-HSWQ-Loader-and-Tools"`, and instructed:
-  `"<nodeId>.<widget_name> — pass these keys as enqueue_workflow (action:\"run_template\") overrides"`.
-- Calling `enqueue_workflow (action:"run_template", template:"moss t2i", ...)` failed with:
+  `'<nodeId>.<widget_name> — pass these keys as enqueue_workflow (action:"run_template") overrides'`.
+- Calling `enqueue_workflow` (`action:"run_template"`, `template:"moss t2i"`) failed with:
   `VALIDATION_ERROR: No template named "moss t2i"`.
 - Root cause: `templateSchemaAction` fell back to `loadServerTemplate(name)` (`/api/workflow_templates`) when `resolvePackWorkflowFile(name)` returned `null`, whereas `runTemplateAction` only checked `resolvePackWorkflowFile(args.template)` (`packs/`).
 - Workaround required: locating the `.json` file on disk, calling `get_workflow (action:"strip", path=...)`, manually patching widgets, and calling `enqueue_workflow (action:"enqueue")`.
@@ -39,7 +39,7 @@ While the full pipeline succeeded, six concrete gaps and friction points were ob
    - Live server custom-node template via `loadServerTemplate(templateName)` (`source: "server-template:<module>"`).
 3. Extracted `normalizeTemplateApiGraph(parsed)` to handle both disk-loaded pack JSONs and server-fetched template JSONs uniformly (API format pass-through or UI-to-API conversion via `convertUiToApi`).
 4. Updated error handling in `runTemplateAction` so unresolvable names surface near-matches from both bundled packs and indexed server templates.
-5. Included `source` in the `run_template` JSON response payload.
+5. Included `source` in the `action:"run_template"` JSON response payload.
 6. Updated the `action:"run_template"` tool description in `src/tools/workflow-execute.ts` to document support for both `list_packs (action:"list")` and `list_packs (action:"list_templates")`.
 7. Added unit tests in `src/__tests__/tools/run-template.test.ts` covering server-template resolution + overrides and combined pack/server near-match errors.
 

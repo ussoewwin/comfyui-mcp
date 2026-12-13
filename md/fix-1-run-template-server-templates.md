@@ -1,4 +1,4 @@
-# Technical Specification: Unifying `run_template` with `template_schema` for Custom-Node Server Templates
+# Technical Specification: Unifying `action:"run_template"` with `action:"template_schema"` for Custom-Node Server Templates
 
 - **Scope**: `enqueue_workflow (action:"run_template")` & `enqueue_workflow (action:"template_schema")`
 - **Upstream PR**: `https://github.com/artokun/comfyui-mcp/pull/3067` (`fix/run-template-server-templates`)
@@ -14,7 +14,7 @@ In `comfyui-mcp`, `enqueue_workflow` exposes two paired actions intended to form
    ```text
    <nodeId>.<widget_name> — pass these keys as enqueue_workflow (action:"run_template") overrides
    ```
-2. `enqueue_workflow (action:"run_template", template, overrides)` — resolves the same named template, applies `<nodeId>.<widget_name>` widget overrides via `modifyWorkflow`, and enqueues the graph.
+2. `enqueue_workflow` (`action:"run_template"`) — resolves the same named template, applies `<nodeId>.<widget_name>` widget overrides via `modifyWorkflow`, and enqueues the graph.
 
 ### Architectural Divergence Before the Fix
 
@@ -31,23 +31,23 @@ When a custom node pack registers an example workflow via ComfyUI's `/api/workfl
 
 1. `list_packs (action:"list_templates")` lists `"moss t2i"` under `ComfyUI-HSWQ-Loader-and-Tools`.
 2. `enqueue_workflow (action:"template_schema", template:"moss t2i")` succeeds with `source: "server-template:ComfyUI-HSWQ-Loader-and-Tools"` and returns all overridable `<nodeId>.<widget_name>` keys.
-3. Calling `enqueue_workflow (action:"run_template", template:"moss t2i", overrides:{...})` fails with:
+3. Calling `enqueue_workflow` (`action:"run_template"`, `template:"moss t2i"`) fails with:
    ```text
    VALIDATION_ERROR: No template named "moss t2i". Available templates: anima, ...
    ```
 
-This forced callers to abandon `run_template`, locate the workflow JSON on disk manually, run `get_workflow (action:"strip", path=...)`, manually patch the resulting API graph, and submit it via `enqueue_workflow (action:"enqueue")`.
+This forced callers to abandon `action:"run_template"`, locate the workflow JSON on disk manually, run `get_workflow (action:"strip", path=...)`, manually patch the resulting API graph, and submit it via `enqueue_workflow (action:"enqueue")`.
 
 ---
 
 ## 2. Design & Execution Pipeline
 
-To eliminate duplication and guarantee identical behavior between `template_schema` and `run_template`, `loadServerTemplate()` is exported directly from `src/tools/template-schema.ts` and shared by `runTemplateAction()` in `src/tools/run-template.ts`.
+To eliminate duplication and guarantee identical behavior between `action:"template_schema"` and `action:"run_template"`, `loadServerTemplate()` is exported directly from `src/tools/template-schema.ts` and shared by `runTemplateAction()` in `src/tools/run-template.ts`.
 
 ### End-to-End Resolution & Execution Flow
 
 ```text
-enqueue_workflow (action:"run_template", template, overrides, wait, timeout_s, disable_random_seed)
+enqueue_workflow (action:"run_template") — template, overrides, wait, timeout_s, disable_random_seed
   │
   ├─ templateName = args.template.trim()
   │
@@ -84,9 +84,9 @@ enqueue_workflow (action:"run_template", template, overrides, wait, timeout_s, d
 
 ### Key Design Properties
 
-- **Single source of truth for server template resolution**: Reusing `loadServerTemplate` guarantees that reverse-proxy base paths (`getComfyUIBaseUrl()`), gateway authentication headers (`getComfyUIAuthHeaders()`), JSON guard classification (`readComfyJson` / `classifyNonJson`), qualified `<module>/<name>` disambiguation, and multi-endpoint fallback (`/templates/`, `/api/workflow_templates/`, `/extensions/`) behave identically across `template_schema` and `run_template`.
+- **Single source of truth for server template resolution**: Reusing `loadServerTemplate` guarantees that reverse-proxy base paths (`getComfyUIBaseUrl()`), gateway authentication headers (`getComfyUIAuthHeaders()`), JSON guard classification (`readComfyJson` / `classifyNonJson`), qualified `<module>/<name>` disambiguation, and multi-endpoint fallback (`/templates/`, `/api/workflow_templates/`, `/extensions/`) behave identically across `action:"template_schema"` and `action:"run_template"`.
 - **Uniform UI-to-API conversion**: Replacing file-only `loadTemplateApiGraph(wfFile: string)` with `normalizeTemplateApiGraph(parsed: unknown)` ensures both disk-backed bundled packs and HTTP-fetched server templates follow the exact same `isApiFormat` / `isUiFormat` + `convertUiToApi` path.
-- **Explicit `source` provenance**: Adding `source` (`"pack:<name>"` or `"server-template:<module>"`) to the `run_template` response payload lets callers verify which template provider satisfied an unqualified name.
+- **Explicit `source` provenance**: Adding `source` (`"pack:<name>"` or `"server-template:<module>"`) to the `action:"run_template"` response payload lets callers verify which template provider satisfied an unqualified name.
 
 ---
 
