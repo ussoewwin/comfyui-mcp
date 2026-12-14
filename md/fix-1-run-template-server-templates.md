@@ -2,7 +2,7 @@
 
 - **Scope**: `enqueue_workflow (action:"run_template")` & `enqueue_workflow (action:"template_schema")`
 - **Upstream PR**: `https://github.com/artokun/comfyui-mcp/pull/3067` (`fix/run-template-server-templates`)
-- **Fork Commits**: `ce9622b7`, `168e6d9f` (`https://github.com/ussoewwin/comfyui-mcp`)
+- **Fork Commits**: `ce9622b7`, `168e6d9f`, `2fced01f` (`https://github.com/ussoewwin/comfyui-mcp`, PR branch `b98c122e`)
 
 ---
 
@@ -56,14 +56,13 @@ enqueue_workflow (action:"run_template") — template, overrides, wait, timeout_
   │     └─ Null   ──► 2. Server Template Fallback: loadServerTemplate(templateName)
   │                     ├─ GET ${getComfyUIBaseUrl()}/api/workflow_templates (with getComfyUIAuthHeaders())
   │                     ├─ resolveTemplateFromIndex(index, templateName)
-  │                     │    ├─ Ambiguous ──► ValidationError("Could not resolve template ... Candidates: <mod>/<name>, ...")
-  │                     │    ├─ HTTP/Fetch error ──► ValidationError("Could not resolve template ...")
-  │                     │    └─ Not found / offline ──► ValidationError("No template named ... Did you mean: <packs + server near-matches>?")
+  │                     │    ├─ Ambiguous (`kind: "ambiguous"`) ──► ValidationError("Could not resolve template ... Candidates: <mod>/<name>, ...")
+  │                     │    ├─ Unavailable (`kind: "unavailable"`) ──► ValidationError("Could not resolve template ...")
+  │                     │    └─ Not found (`kind: "not-found"`) ──► ValidationError("No template named ... Did you mean: <packs + server near-matches>?")
   │                     └─ Fetch JSON from candidate endpoints in order:
-  │                          1. /templates/<encoded>.json
-  │                          2. /api/workflow_templates/<module>/<encoded>.json
-  │                          3. /extensions/<module>/example_workflows/<encoded>.json
-  │                        ──► { graph, source: "server-template:<module>" }
+  │                          - Core (`comfyui-workflow-templates`): `/templates/` → `/api/workflow_templates/<module>/` → `/extensions/<module>/example_workflows/`
+  │                          - Custom-node modules: `/api/workflow_templates/<module>/` → `/extensions/<module>/example_workflows/` → `/templates/`
+  │                        ──► { ok: true, graph, source: "server-template:<module>" }
   │
   ├─ 3. Graph Normalization: normalizeTemplateApiGraph(parsed)
   │     ├─ isApiFormat(parsed) ──► return parsed
@@ -92,27 +91,28 @@ enqueue_workflow (action:"run_template") — template, overrides, wait, timeout_
 
 ## 3. Error Classification Semantics
 
-`loadServerTemplate()` returns `{ error: string; available: string[]; ... }` for four distinct failure classes. `runTemplateAction()` maps them as follows:
+`loadServerTemplate()` returns a discriminated `ServerTemplateResult` (`{ ok: true; graph: unknown; source: string } | { ok: false; kind: ServerTemplateErrorKind; error: string; available: string[]; ... }`). `runTemplateAction()` branches directly on `serverRes.kind`:
 
-| Condition | Detection in `run-template.ts` | Thrown `ValidationError` Format | Rationale |
+| `serverRes.kind` | Trigger Conditions | Thrown `ValidationError` Format | Rationale |
 |---|---|---|---|
-| **Ambiguous match** (same template name in multiple custom-node modules) | `serverRes.error.includes("provided by multiple sources")` | `Could not resolve template "<name>": <serverRes.error> Candidates: <modA>/<name>, <modB>/<name>.` | Avoids falsely claiming `"No template named ..."` when multiple valid matches exist; surfaces exact qualified `<module>/<name>` identifiers. |
-| **Server index / JSON fetch error** (HTTP 4xx/5xx, non-JSON gateway response, or indexed template failed to fetch) | `serverRes.error.includes("template index could not be read")` or `serverRes.error.includes("workflow JSON could not be fetched")` | `Could not resolve template "<name>": <serverRes.error>` | Preserves the true HTTP/transport failure verdict instead of collapsing it into a false `"not found"`. |
-| **Not found on server** or **server unreachable** (e.g. offline test / typo on a pack name) | Fallback branch | `No template named "<name>". Did you mean: <nearPacks + nearServer>? (<serverRes.error>) Use list_packs to browse all templates.` | Combines near-matches from both bundled packs and indexed server templates while keeping offline behavior and existing test expectations (`No template named ...`) intact. |
+| `"ambiguous"` | Same template name exists in multiple custom-node modules | `Could not resolve template "<name>": <serverRes.error> Candidates: <modA>/<name>, <modB>/<name>.` | Avoids falsely claiming `"No template named ..."` when multiple valid matches exist; surfaces exact qualified `<module>/<name>` identifiers. |
+| `"unavailable"` | ComfyUI unreachable, `/api/workflow_templates` returns non-2xx HTTP status or non-JSON body, or indexed template JSON fails to fetch | `Could not resolve template "<name>": <serverRes.error>` | Never claims a template does not exist when the server could not be reached or failed to answer. |
+| `"not-found"` | `/api/workflow_templates` answered cleanly without matching `<name>` | `No template named "<name>". Did you mean: <nearPacks + nearServer>? (<serverRes.error>) Use list_packs to browse all templates.` | Combines near-matches from both bundled packs and indexed server templates only when the index was actually consulted. |
 
 ---
 
 ## 4. File-by-File Change Summary
 
 ### 1. `src/tools/template-schema.ts`
-- Exported `loadServerTemplate` (`export async function loadServerTemplate(...)`).
-- No runtime logic modified inside `template-schema.ts`.
+- Exported `ServerTemplateErrorKind` (`"not-found" | "ambiguous" | "unavailable"`), `ServerTemplateResult`, and `loadServerTemplate(name)`.
+- Tagged every failure path in `loadServerTemplate` with its structured `kind` and updated `templateSchemaAction` to check `if (!res.ok)`.
+- Reordered candidate URLs so custom-node modules (`module !== "comfyui-workflow-templates"`) try `/api/workflow_templates/<module>/` and `/extensions/<module>/example_workflows/` before `/templates/`, preventing a same-named core template from shadowing a custom-node template.
 
 ### 2. `src/tools/run-template.ts`
 - Imported `loadServerTemplate` from `./template-schema.js`.
 - Refactored `loadTemplateApiGraph(wfFile)` into `normalizeTemplateApiGraph(parsed)` so JSON parsing is separated from UI/API normalization.
 - Updated `runTemplateAction` step 1 to trim `args.template`, check `resolvePackWorkflowFile(templateName)`, and fall back to `loadServerTemplate(templateName)`.
-- Added error classification distinguishing ambiguous matches and HTTP/fetch errors (`Could not resolve template ...`) from not-found errors (`No template named ...` with merged pack + server `nearMatches`).
+- Switched on `serverRes.kind` (`"ambiguous"` / `"unavailable"` → `Could not resolve template ...`, `"not-found"` → `No template named ...` with merged pack + server `nearMatches`).
 - Added `source` to the `base` response object returned for both immediate (`wait: false`) and awaited (`wait: true`) executions.
 
 ### 3. `src/tools/workflow-execute.ts`
@@ -125,10 +125,13 @@ enqueue_workflow (action:"run_template") — template, overrides, wait, timeout_
 - Regenerated via `npm run docs:gen` so the published tool reference matches the updated `enqueue_workflow` schema description.
 
 ### 5. `src/__tests__/tools/run-template.test.ts`
-Added three unit tests using `vi.stubGlobal("fetch", ...)` with `try / finally { vi.unstubAllGlobals(); }` (isolated from any live ComfyUI server):
+Made the entire suite hermetic by stubbing `globalThis.fetch` in `beforeEach` (returning `{}` for `/api/workflow_templates`) and restoring via `vi.unstubAllGlobals()` in `afterEach`, and added six unit tests:
 1. **`resolves and runs a custom-node-contributed server template when not a bundled pack`**: Mocks `/api/workflow_templates` returning `{"ComfyUI-HSWQ-Loader-and-Tools": ["moss t2i"]}` and `/api/workflow_templates/ComfyUI-HSWQ-Loader-and-Tools/moss%20t2i.json` returning `TEMPLATE_GRAPH`; asserts overrides (`6.text`, `3.steps`) are applied to the enqueued graph and `out.source === "server-template:ComfyUI-HSWQ-Loader-and-Tools"`.
 2. **`includes near-matches from server templates when neither pack nor server resolves`**: Mocks `/api/workflow_templates` with `"moss t2i"`, queries `"moss"`, and asserts `No template named "moss"` plus `ComfyUI-HSWQ-Loader-and-Tools/moss t2i` in the error output without enqueueing.
 3. **`surfaces ambiguity without claiming the template does not exist`**: Mocks `/api/workflow_templates` with `{"pack-a": ["shared"], "pack-b": ["shared"]}`, queries `"shared"`, and asserts `Could not resolve template` (and NOT `No template named`), plus both `pack-a/shared` and `pack-b/shared` candidates.
+4. **`reports unavailable (not 'No template named') when ComfyUI is unreachable`**: Mocks `fetch` rejecting with `TypeError("fetch failed")` and asserts `Could not resolve template` + `"unreachable"` (and NOT `No template named`).
+5. **`reports unavailable (not 'No template named') when /api/workflow_templates returns HTTP 502`**: Mocks `502 Bad Gateway` and asserts `Could not resolve template` + `"502"` (and NOT `No template named`).
+6. **`prefers custom-node module endpoint over /templates/<name>.json so a same-named core template cannot shadow it`**: Mocks both `/templates/shared.json` and `/api/workflow_templates/MyPack/shared.json`, and asserts the module graph is enqueued with `source: "server-template:MyPack"` without fetching `/templates/shared.json`.
 
 ---
 
@@ -136,11 +139,11 @@ Added three unit tests using `vi.stubGlobal("fetch", ...)` with `try / finally {
 
 | Check | Command | Result |
 |---|---|---|
-| TypeScript build | `npm run build` (`tsc`) | Passed (0 errors) |
-| Targeted template tests | `npx vitest run src/__tests__/tools/run-template.test.ts src/__tests__/tools/template-schema.test.ts` | 32 / 32 passed (15 `run-template` + 17 `template-schema`) |
-| Full unit test suite | `npm run test:vitest` | 814 / 814 test files passed (15,045 passed, 8 skipped) |
+| TypeScript lint / build | `npm run lint` (`tsc --noEmit`) & `npm run build` | Passed (0 errors) |
+| Targeted template & execution suites (`b98c122e` / `2fced01f`) | `npx vitest run src/__tests__/tools/run-template.test.ts src/__tests__/tools/template-schema.test.ts src/__tests__/tools/html-instead-of-json.test.ts src/__tests__/tools/workflow-execute.test.ts` | 75 / 75 passed on PR branch (`b98c122e`); 79 / 79 passed on `main` (`2fced01f`) |
+| Full unit test suite (`ce9622b7`) | `npm run test:vitest` | 814 / 814 test files passed (15,045 passed, 8 skipped) |
 | Locale completeness | `npm run i18n:check` | Passed (11 locales, 183 keys, 100%) |
-| Tool vocabulary guard | `npm run check:vocabulary` | Passed (1,951 files, 0 dead refs) |
+| Tool vocabulary guard | `npm run check:vocabulary` | Passed (1,955 files on `main`, 0 dead refs) |
 | Unknown-collapse gate | `npm run check:unknown-collapse` | Passed (0 sites, no new collapses) |
 | Vocabulary ledger check | `npm run vocab:export -- --check` | Passed (38 core, 96 panel, 160 dead) |
 | Docs MDX & link checks | `npm run check:docs-mdx` & `npm run check:docs-links` | Passed (314 MDX files, 315 pages) |
@@ -150,4 +153,4 @@ Added three unit tests using `vi.stubGlobal("fetch", ...)` with `try / finally {
 ## 6. Deployment & Branch Hygiene Notes
 
 - **Local MCP runtime**: `comfyui-mcp` executes compiled JavaScript from `dist/` (`node dist/index.js`). Running `npm run build` updates `dist/tools/run-template.js`, `dist/tools/template-schema.js`, and `dist/tools/workflow-execute.js`; an active MCP server process picks up the updated build on its next restart.
-- **Upstream PR isolation**: The fork's `main` branch also carries local planning documentation under `md/`. The upstream PR (`artokun/comfyui-mcp#3067`) was cut cleanly from upstream `f1ed0484` onto `fix/run-template-server-templates` containing only the two functional commits (`7bf711e0`, `6537a4aa`) across the 5 code/test/doc files.
+- **Upstream PR isolation**: The fork's `main` branch also carries local planning documentation under `md/`. The upstream PR (`artokun/comfyui-mcp#3067`) was cut cleanly from upstream `f1ed0484` onto `fix/run-template-server-templates` containing only the functional commits (`7bf711e0`, `6537a4aa`, `b98c122e`) across the 5 code/test/doc files.
