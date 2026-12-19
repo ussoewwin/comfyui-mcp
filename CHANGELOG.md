@@ -11,7 +11,7 @@ All notable changes to this project are documented here. This project adheres to
 ### MCP
 
 #### Added
-- `moss-image-prompt-enhancer` skill: expands an image idea into a detailed MOSS-Image caption or a pixel Layout draft and compiles it into a ready-to-paste prompt (caption prose, or centered yxyx boxes from absolute xyxy pixels, with dimensions as multiples of 16 and invalid boxes rejected instead of clipped). See the Release Notes.
+- `moss-image-prompt-enhancer` skill: expands an image idea into a detailed MOSS-Image caption or a pixel Layout draft and compiles it into a ready-to-paste prompt (caption prose, or centered yxyx boxes from absolute xyxy pixels, with dimensions as multiples of 16 and invalid boxes rejected instead of clipped). See [Release Notes](https://github.com/ussoewwin/comfyui-mcp/releases/tag/v1.0.2).
 
 
 ## [1.0.1] - 2026-12-19
@@ -21,6 +21,7 @@ All notable changes to this project are documented here. This project adheres to
 #### Fixed
 - explain Node certificate trust failures (#3097)
 - preserve nonfatal ComfyUI execution warnings (#3093)
+- See [Release Notes](https://github.com/ussoewwin/comfyui-mcp/releases/tag/v1.0.1).
 
 
 ## [1.0.0] - 2026-12-18
