@@ -123,6 +123,12 @@ WebSocket 和本地 FS / 进程工具会抛出明确的 `CLOUD_UNSUPPORTED` 错�
 
 ## 令牌
 
+在 Agent Panel 中，把这两个令牌保存到 **API Keys** 卡片里：打开面板的连接菜单（点击面板顶部的
+状态指示），然后点击 **API Keys**。令牌保存在运行 comfyui-mcp 的机器上，无需重启即可生效，并随
+每一次需要它的下载一起发送，包括远程 ComfyUI 通过面板包执行的下载。它们从不写入 ComfyUI 主机。
+0.15.189 及更早版本的面板在 ComfyUI 设置中还有 **Set CivitAI token…** 和
+**Set HuggingFace token…** 按钮；更新的面板只有这张卡片。不使用面板时，请设置下面的环境变量。
+
 <ParamField path="CIVITAI_API_TOKEN" type="string">
   CivitAI API 令牌。用于有门禁 / 抢先体验的下载。作为 bearer 头发送（从不放进 URL）。
 </ParamField>
@@ -237,6 +243,12 @@ npx -y comfyui-mcp@latest connect
   （设置 → Comfy MCP Agent → General）会通过 `set_config` 桥接帧**实时**覆盖它 ——
   不用重连 —— 并优先于这个环境变量值。
 </ParamField>
+<ParamField path="COMFYUI_MCP_MAX_TOOL_ROUNDS" type="number" default="unlimited (cloud) / 32 (local)">
+  进程内代理通道（ChatGPT 登录、Grok、OpenRouter、自定义端点、GLM、Moonshot、Ollama、LM Studio、
+  llama.cpp）每轮的工具调用轮数上限。默认云端通道**不限制**，本地运行时（Ollama、LM Studio、llama.cpp）
+  在 **32** 轮后停止。设为正整数则所有通道都按该轮数限制；`0` 则全部取消限制。面板的停止按钮随时可以
+  结束当前轮。Claude、Codex 和 Gemini 在各自的 CLI 中运行，不受影响。
+</ParamField>
 
 ### 安全桥接（驱动远程 / 云端实例）
 
@@ -245,6 +257,42 @@ npx -y comfyui-mcp@latest connect
 Private Network Access）。编排器会自动升级到安全 `wss://` 隧道，于是不用提示、任何
 浏览器都能用。完整走查见 [云端部署](/docs/zh/cloud-deployment)；要跑自己的隧道基础
 设施而不是默认 cloudflared 快速隧道，见 [自建中继](/docs/zh/self-hosted-relay)。
+
+#### 配对 pod 的面板（每个 pod 一次）
+
+向 pod 通告隧道 URL 的请求没有认证 —— 任何能访问 pod 的 ComfyUI 的人都能提交自己的
+URL —— 所以 pod 的面板只使用带有证明的 `wss://` 桥接，该证明由只有你持有的**配对密钥**签名。
+`connect` 第一次向某个 pod 通告时，会打印一条配对链接：
+
+```text
+https://<pod-id>-3000.proxy.runpod.net/#cmcp-pair=<code>
+```
+
+在你用来访问该 pod 的浏览器里打开这条链接一次。配对码位于 URL 片段中，浏览器从不会把它
+发送给服务器；面板会为该 pod 保存它，并从地址栏移除。如果你是通过其他方式打开 pod 的，请打开
+Agent Panel 的连接菜单（点击面板顶部的状态指示），把配对码或整条链接粘贴到菜单顶部的配对卡片中。
+在等待配对的 pod 上，该菜单会自动打开。在 0.15.189 及更早版本的面板中，这个输入框位于
+**Settings → Advanced → Pairing code**。密钥按 pod 保存在
+`~/.comfyui-mcp/bridge-pairing.json`（权限 0600），重启后同一链接依然有效；删除该 pod 的条目
+即可重新配对。
+
+在配对之前，面板会拒绝通告的桥接、说明原因，并且绝不会通过它发送你的 API 密钥。来自旧版
+comfyui-mcp（没有证明）的通告同样会被拒绝，并提示你更新 comfyui-mcp。手动粘贴的 Bridge URL
+（**Settings → Advanced → Bridge URL**）和本地 `ws://127.0.0.1` 桥接不需要配对。
+
+#### 当 Cloudflare 迟迟未发布快速隧道时
+
+cloudflared 会在 Cloudflare 发布主机名之前就报告快速隧道已创建。通常主机名在一两秒后即可解析。有时需要几分钟，在此之前桥接 URL 无法解析，面板也无法连接。这段时间内隧道并没有失效，因此 `connect` 会保持隧道打开，并持续向 pod 通告它的 URL：面板会不断重试，一旦主机名出现就自动连接。
+
+`connect` 会在后台检查每条新隧道（先向该域自身的域名服务器发起一次 DNS 查询，再通过隧道向本地桥接发送一次请求），只有检查通过后才会打印 "secure panel bridge ready" 横幅。如果大约 25 秒后主机名仍未发布，日志会提示一次：
+
+```text
+[secure-bridge] waiting on Cloudflare: quick tunnel <name>.trycloudflare.com is created, but Cloudflare has not published its hostname yet. This can take several minutes. Nothing needs doing: the tunnel stays open, and the pod's panel will connect by itself once the hostname is published. Restarting comfyui-mcp will not speed this up (a restart starts the wait over with a new tunnel).
+```
+
+让它继续运行。主机名发布后会出现第二行 `quick tunnel <name> is reachable now`；过早查询过该名称的浏览器可能会把“未找到”的结果再保留一两分钟，之后面板即可连接。只有在 10 分钟仍没有主机名时，`connect` 才会更换隧道，且最多更换两次。如果第三条隧道也未发布，日志会提示一次（`Cloudflare has still not published its hostname`），最后一条隧道会保持打开并继续通告，以便它稍后出现时仍可使用。正常工作的隧道每 30 秒复查一次；如果它消失，会报告一次并被替换。
+
+`connect` 绝不会自行切换到不安全的桥接。如果不想等待，可以使用 `--insecure-bridge` 重新启动（当浏览器与 comfyui-mcp 运行在同一台机器上，或通过端口转发访问它时），或使用自己托管的中继（`COMFYUI_MCP_TUNNEL_BACKEND=relay`，参见 [自建中继](/docs/zh/self-hosted-relay)）。如果 comfyui-mcp 既无法直接访问域名服务器，也无法直接访问隧道（例如处于强制代理之后），它就无法判断隧道的状态；这时它会在日志中写入 `could not confirm`，并把隧道视为可用。
 
 <ParamField path="COMFYUI_MCP_INSECURE_BRIDGE" type="boolean" default="false">
   即使在驱动远程 https 目标时，也强制使用普通回环 `ws://` 桥接，而不是自动升级到安全

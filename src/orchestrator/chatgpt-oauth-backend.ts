@@ -6,12 +6,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { logger } from "../utils/logger.js";
+import { maxToolRoundsFor, maxToolRoundsNote } from "./tool-round-limit.js";
 import { errorText } from "./error-text.js";
 import type { AgentEvent, BackendStartOptions, ModelChoice, NeutralTurn } from "./agent-backend.js";
 import { CHATGPT_CAPABILITIES, stampTurn } from "./agent-backend.js";
 import { resolveOpenAICodexOAuth } from "../services/code-provider-auth.js";
 import { asRateLimitError, sanitizeDetail, sendWithRateLimitRetry } from "./rate-limit.js";
 import { OllamaBackend, type OllamaBackendDeps } from "./ollama-backend.js";
+import { unrestoredResumeNote } from "./turn-history-store.js";
 
 const CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
 const CHATGPT_SYSTEM_PROMPT = [
@@ -29,7 +31,6 @@ const CHATGPT_SYSTEM_PROMPT = [
 export const CHATGPT_DEFAULT_MODEL =
   process.env.COMFYUI_MCP_CHATGPT_MODEL?.trim() || "gpt-5.6-luna";
 
-const MAX_TOOL_ROUNDS = 32;
 
 type CodexInputItem = Record<string, unknown>;
 
@@ -242,6 +243,9 @@ export class ChatGptOAuthBackend extends OllamaBackend {
   private accountId = "";
   private turnHistory: TurnMessage[] = [];
   private chatgptSessionId: string | null = null;
+  /** Set when a `resume` found no transcript to restore; the next user message
+   *  carries the notice, so the model never believes it remembers what it does not. */
+  private codexUnrestoredResume: string | null = null;
 
   constructor(deps: Omit<OllamaBackendDeps, "api" | "host" | "apiKey" | "backendId"> = {}) {
     super({
@@ -428,7 +432,32 @@ export class ChatGptOAuthBackend extends OllamaBackend {
 
     const fresh = !this.chatgptSessionId || (opts.resume && opts.resume !== this.chatgptSessionId);
     this.chatgptSessionId = opts.resume ?? this.chatgptSessionId ?? `chatgpt-${randomUUID()}`;
-    if (fresh) this.turnHistory = [];
+    if (fresh) {
+      this.turnHistory = [];
+      this.codexUnrestoredResume = null;
+      if (opts.resume) {
+        // A resume on an instance that does not hold this conversation: the
+        // process (or just this backend) was replaced. The id alone restores
+        // nothing — the conversation IS the history, so reload it.
+        const saved = this.historyStore?.load<TurnMessage>(opts.resume) ?? null;
+        if (saved) {
+          this.turnHistory = saved.messages;
+          logger.info(
+            `[chatgpt-oauth-backend] resumed ${opts.resume}: restored ${saved.messages.length} message(s) from the saved transcript`,
+          );
+        } else {
+          this.codexUnrestoredResume = opts.resume;
+          logger.warn(
+            `[chatgpt-oauth-backend] resume of ${opts.resume} found no saved transcript — the conversation starts EMPTY and the model will be told so`,
+          );
+        }
+      } else {
+        // A new session: write its (empty) transcript now, so a restart before
+        // the first message resumes an honestly empty conversation instead of
+        // reporting a lost one.
+        this.persistCodexHistory();
+      }
+    }
     yield { type: "session", sessionId: this.chatgptSessionId, model: this.model };
 
     const instructions = [CHATGPT_SYSTEM_PROMPT, this.deps.systemAppend].filter(Boolean).join("\n\n");
@@ -437,6 +466,12 @@ export class ChatGptOAuthBackend extends OllamaBackend {
     for await (const turn of opts.channel) {
       yield* stampTurn(this.runCodexTurn(turn, instructions, opts), ++turnSeq);
     }
+  }
+
+  /** Save the conversation. Called only where the history is well-formed for the
+   *  provider — never between a tool call and its result (turn-history-store.ts). */
+  private persistCodexHistory(): void {
+    if (this.chatgptSessionId) this.historyStore?.save(this.chatgptSessionId, this.turnHistory);
   }
 
   private async *runCodexTurn(
@@ -450,7 +485,11 @@ export class ChatGptOAuthBackend extends OllamaBackend {
     // Vision (same contract as the Ollama family): always attempt inline
     // delivery — GPT models take images, and if the endpoint rejects them the
     // strip-and-retry below degrades honestly instead of failing the turn.
-    const userMsg: TurnMessage = { role: "user", content: turn.text };
+    const userMsg: TurnMessage = {
+      role: "user",
+      content: (this.codexUnrestoredResume ? unrestoredResumeNote(this.codexUnrestoredResume) : "") + turn.text,
+    };
+    this.codexUnrestoredResume = null;
     if (turn.images?.length) {
       const resolved = (await Promise.all(turn.images.slice(0, 4).map((r) => this.fetchImageB64(r)))).filter(
         (r): r is { b64: string; mime: string } => r !== null,
@@ -461,11 +500,13 @@ export class ChatGptOAuthBackend extends OllamaBackend {
       }
     }
     this.turnHistory.push(userMsg);
+    this.persistCodexHistory();
 
     let resultEmitted = false;
     let imagesStripped = false;
     try {
-      for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      const maxToolRounds = maxToolRoundsFor(this.id);
+      for (let round = 0; round < maxToolRounds; round++) {
         const stream = this.codexResponsesStream(
           instructions,
           historyToCodexInput(this.turnHistory),
@@ -522,6 +563,7 @@ export class ChatGptOAuthBackend extends OllamaBackend {
 
         if (!toolCalls.length) {
           this.turnHistory.push({ role: "assistant", content });
+          this.persistCodexHistory();
           yield { type: "assistant", text: content, id: streamId ?? undefined, usage };
           yield { type: "result", ok: true, usage };
           resultEmitted = true;
@@ -541,10 +583,13 @@ export class ChatGptOAuthBackend extends OllamaBackend {
             content: text.slice(0, 16000),
           });
         }
+        // Every call of this round has its result: a well-formed point to save, so
+        // a process killed during the NEXT round loses that round, not the task.
+        this.persistCodexHistory();
       }
       yield {
         type: "assistant",
-        text: "(stopped: too many tool rounds in one turn — ask me to continue)",
+        text: maxToolRoundsNote(maxToolRounds),
       };
       yield { type: "result", ok: false, subtype: "max_tool_rounds" };
       resultEmitted = true;

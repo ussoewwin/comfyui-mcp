@@ -138,6 +138,15 @@ error. Architecture and `cloud-client` dispatcher originally contributed by
 
 ## Tokens
 
+In the Agent Panel, save these two tokens in the **API Keys** card: open the panel's
+connection menu (click the status pill at the top of the panel), then **API Keys**. They
+are stored on the machine that runs comfyui-mcp, take effect without a restart, and are
+sent with each download that needs them — including one a remote ComfyUI performs
+through the panel pack. They are never written to the ComfyUI host. Panels 0.15.189 and
+older also have a **Set CivitAI token…** and a **Set HuggingFace token…** button in
+ComfyUI's Settings; newer panels have only the card. Without the panel, set the
+environment variables below.
+
 <ParamField path="CIVITAI_API_TOKEN" type="string">
   CivitAI API token. Used for gated/early-access downloads. Sent as a bearer header (never in URLs).
 </ParamField>
@@ -260,6 +269,13 @@ npx -y comfyui-mcp@latest connect
   overrides this **live** via a `set_config` bridge frame — no reconnect needed —
   taking precedence over this env value.
 </ParamField>
+<ParamField path="COMFYUI_MCP_MAX_TOOL_ROUNDS" type="number" default="unlimited (cloud) / 32 (local)">
+  Per-turn tool-round ceiling for the in-process agent lanes (ChatGPT sign-in, Grok, OpenRouter,
+  Custom endpoint, GLM, Moonshot, Ollama, LM Studio, llama.cpp). By default cloud lanes have **no
+  limit** and local runtimes (Ollama, LM Studio, llama.cpp) stop after **32** rounds. A positive
+  integer caps every lane at that many rounds; `0` removes the limit everywhere. The panel's Stop
+  button ends a turn at any time. Claude, Codex and Gemini run in their own CLIs and are unaffected.
+</ParamField>
 
 ### Secure bridge (driving a remote/cloud pod)
 
@@ -270,6 +286,67 @@ orchestrator automatically upgrades to a secure `wss://` tunnel so it works with
 no prompt, in any browser. See [Cloud deployment](./cloud-deployment) for the full
 walkthrough and [Self-hosted relay](./self-hosted-relay) for running your own
 tunnel infrastructure instead of the default cloudflared quick tunnel.
+
+#### Pairing a pod's panel (once per pod)
+
+Advertising the tunnel URL to the pod is unauthenticated — anyone who can reach the
+pod's ComfyUI could post their own URL — so the pod's panel only uses an advertised
+`wss://` bridge that carries a proof signed with a **pairing key** only you hold. The
+first time `connect` advertises to a pod, it prints a pairing link:
+
+```text
+https://<pod-id>-3000.proxy.runpod.net/#cmcp-pair=<code>
+```
+
+Open that link once in the browser you use for the pod. The code sits in the URL
+fragment, which browsers never send to the server; the panel saves it for that pod and
+removes it from the address bar. If you opened the pod some other way, open the Agent
+Panel's connection menu (click the status pill at the top of the panel) and paste the
+code, or the whole link, into the pairing card at the top. On a pod that is waiting to
+be paired, the menu opens by itself. Panels 0.15.189 and older have the field under
+**Settings → Advanced → Pairing code**. The key is stored per pod in
+`~/.comfyui-mcp/bridge-pairing.json` (mode 0600), so the same link keeps working across
+restarts; delete the pod's entry to re-pair.
+
+Until the panel is paired it refuses the advertised bridge, says why, and never sends
+your API keys over it. An advertisement from an older comfyui-mcp (no proof) is refused
+too, with a message to update comfyui-mcp. A Bridge URL you paste by hand
+(**Settings → Advanced → Bridge URL**) and local `ws://127.0.0.1` bridges need no pairing.
+
+#### When Cloudflare is slow to publish the quick tunnel
+
+cloudflared reports a quick tunnel as created before Cloudflare has published its
+hostname. Usually the hostname resolves a second or two later. Sometimes it takes
+several minutes, and until then the bridge URL does not resolve and the panel cannot
+connect. The tunnel is not dead during that time, so `connect` keeps it open and keeps
+advertising its URL to the pod: the panel retries and connects by itself once the
+hostname exists.
+
+`connect` checks each new tunnel in the background (a DNS lookup at the zone's own
+nameservers, then one request through the tunnel to the local bridge) and prints the
+"secure panel bridge ready" banner only once that passes. If the hostname is still
+unpublished after about 25 seconds, the log says so once:
+
+```text
+[secure-bridge] waiting on Cloudflare: quick tunnel <name>.trycloudflare.com is created, but Cloudflare has not published its hostname yet. This can take several minutes. Nothing needs doing: the tunnel stays open, and the pod's panel will connect by itself once the hostname is published. Restarting comfyui-mcp will not speed this up (a restart starts the wait over with a new tunnel).
+```
+
+Leave it running. A second line, `quick tunnel <name> is reachable now`, follows when
+the hostname is published; a browser that looked the name up too early can keep its "not
+found" answer for another minute or two, and the panel connects after that. Only after
+10 minutes without a hostname does `connect` replace the tunnel, at most twice. If the
+third tunnel is not published either, the log says so once (`Cloudflare has still not
+published its hostname`), and the last tunnel stays open and advertised in case it does
+appear. A working tunnel is re-checked every 30 seconds; one that goes away is reported
+once and replaced.
+
+`connect` never switches to the plain bridge on its own. If you would rather not wait,
+restart with `--insecure-bridge` (when your browser runs on the same machine as
+comfyui-mcp, or reaches it over a port-forward) or use a relay you host
+(`COMFYUI_MCP_TUNNEL_BACKEND=relay`, see [Self-hosted relay](./self-hosted-relay)). If
+comfyui-mcp can reach neither the nameservers nor the tunnel directly (behind a
+mandatory proxy, for example), it cannot tell either way; it then logs
+`could not confirm` and treats the tunnel as usable.
 
 <ParamField path="COMFYUI_MCP_INSECURE_BRIDGE" type="boolean" default="false">
   Force the plain loopback `ws://` bridge even when driving a remote https

@@ -6,6 +6,84 @@ All notable changes to this project are documented here. This project adheres to
 
 ## Unreleased
 
+## [1.0.1] - 2026-12-19
+
+### MCP
+
+#### Fixed
+- explain Node certificate trust failures (#3097)
+- preserve nonfatal ComfyUI execution warnings (#3093)
+
+
+## [1.0.0] - 2026-12-18
+
+### MCP
+
+#### Changed
+- comfyui-mcp is now version 1.0 and actively maintained, with regular releases for fixes and new features, alongside Agent Panel 1.0. Nothing breaks from 0.52.214: tools, skills, packs and configuration are unchanged.
+
+#### Fixed
+- `report_issue`, the report-bug skill and the Tool Reference no longer describe the project as under limited maintenance. Automatic reporting stays off; the result now points at our GitHub issues and Discord (#3094)
+
+
+## [0.52.214] - 2026-12-15
+
+### MCP
+
+#### Fixed
+- a resumed ChatGPT, Ollama or xAI session keeps its conversation across a restart (#3087)
+
+
+## [0.52.213] - 2026-12-15
+
+### MCP
+
+#### Fixed
+- recognise a token-gated comfyui-mcp orchestrator as ours when the port is taken (#3085)
+- replace a quick tunnel that Cloudflare has deleted (#3084)
+- wait until npm serves a release, and never request its package file early (#3083)
+
+
+## [0.52.212] - 2026-12-15
+
+### MCP
+
+#### Fixed
+- a login service with no broker file no longer respawns forever (#3081)
+- explain Manager's "Path not found" update failure on a remote ComfyUI (#3080)
+
+
+## [0.52.211] - 2026-12-15
+
+### MCP
+
+#### Fixed
+- one place to enter CivitAI/HF tokens, and the saved token reaches every download path (#3077)
+- keep a late quick tunnel and say it is waiting on Cloudflare (#3076)
+
+#### Changed
+- point the pairing code at the panel's Connect menu (panel#2362) (#3075)
+
+
+## [0.52.210] - 2026-12-15
+
+### MCP
+
+#### Added
+- `get_image` can clean up renders through the panel's Media Manager: `trash_outputs` (by filenames or a filter; a dry run unless `confirm: true`) moves files into the output folder's `.cmcp-trash`, `list_trash` shows what is there, and `restore_outputs` puts files back without overwriting. Emptying the trash stays in the panel UI only. Needs panel 0.15.189 or newer (#3072)
+
+#### Changed
+- Cloud agent lanes (ChatGPT sign-in, Grok, OpenRouter, Custom endpoint, GLM, Moonshot) no longer stop a turn after 32 tool rounds; local Ollama, LM Studio and llama.cpp keep the 32-round limit. `COMFYUI_MCP_MAX_TOOL_ROUNDS` overrides both: a positive number caps every lane, `0` removes the limit everywhere. The Stop button still ends a turn at any time (#3073)
+
+
+## [0.52.209] - 2026-12-14
+
+### MCP
+
+#### Fixed
+- sign advertised bridge URLs with a per-pod pairing key. **Remote pods:** open the pairing link `connect` prints once per pod (or paste its code into the panel's Settings → Advanced → Pairing code); needs panel 0.15.188. Loopback bridges are unchanged (#3070)
+
+
 ## [0.52.208] - 2026-12-12
 
 ### MCP

@@ -108,6 +108,7 @@ import {
 } from "./turn-origins.js";
 import { listSessions, loadTranscript } from "./history.js";
 import { uploadImageHttp, resetClient } from "../comfyui/client.js";
+import { answerCivitaiFileFrame, civitaiFileAck } from "../services/civitai-version-file.js";
 import {
   setConnectedPanelFallbackOrigins,
   setConnectedPanelOrigins,
@@ -1356,7 +1357,10 @@ export async function runPanelOrchestrator(): Promise<void> {
   // holds it, fail loudly instead of running uselessly. (This also avoids the
   // case where a failed bind leaves the process with no live handles and it
   // exits silently.) First try to reclaim it interactively (see
-  // tryReclaimBridgePort) — only when the holder speaks the panel protocol.
+  // tryReclaimBridgePort) — only when the holder is proven to be comfyui-mcp:
+  // it speaks the panel protocol, or (a token-gated bridge, which refuses the
+  // tokenless probe) its lock file names the listening process. Off a TTY the
+  // exit message names that pid, its version and the command that stops it.
   // A foreign holder (Logitech G HUB on 9180) is named and left running.
   let bound = await bridge.whenReady();
   let reclaim: Awaited<ReturnType<typeof tryReclaimBridgePort>> | undefined;
@@ -1572,6 +1576,15 @@ export async function runPanelOrchestrator(): Promise<void> {
   // browser panel connects automatically — the user never copies a URL. Best
   // effort: on failure the (token-gated) bridge stays up and we log an actionable
   // fix. Held for re-advertise on retarget + teardown on shutdown.
+  //
+  // setupSecureBridge returns as soon as cloudflared is running and advertises
+  // the URL straight away. The banner waits (onReady) until Cloudflare has been
+  // seen publishing the tunnel's hostname, which can take minutes: until then
+  // the URL does not resolve, and the bridge says it is waiting on Cloudflare
+  // instead. A bridge whose tunnels were never published (status "stalled") is
+  // deliberately KEPT here rather than nulled: its last tunnel may still come
+  // alive, and ensureSecureBridge treats null as "none yet" and would start a
+  // new cloudflared on every 5 s readvertise tick.
   let secureBridge: SecureBridge | null = null;
   const printSecureBridgeUrl = (wssUrl: string): void => {
     process.stderr.write(
@@ -1598,8 +1611,11 @@ export async function runPanelOrchestrator(): Promise<void> {
         token: bridgeToken,
         bridge,
         localUrl: localBridgeUrl(lockPort),
+        // The banner is printed by the bridge itself, and only once its URL is
+        // shown to be reachable — a quick tunnel that cloudflared reports as
+        // created can still have a hostname Cloudflare never publishes.
+        onReady: printSecureBridgeUrl,
       });
-      printSecureBridgeUrl(secureBridge.wssUrl);
     } catch (err) {
       logger.error(
         `[panel-orchestrator] secure bridge (cloudflared) failed: ${err instanceof Error ? err.message : String(err)}. ` +
@@ -5291,7 +5307,8 @@ export async function runPanelOrchestrator(): Promise<void> {
       return;
     }
 
-    // Panel-initiated secret (Settings › "Set API key/token…") — NO agent, no
+    // Panel-initiated secret (a Settings "Set … API key…" button; panels up to
+    // 0.15.189 also had one per CivitAI/HuggingFace token) — NO agent, no
     // chat: the panel paints its own masked input and ships the value here
     // directly, over the same loopback/token-gated bridge the agent-initiated
     // request_secret reply already rides. Routed by allowlist: PROVIDER keys
@@ -5318,7 +5335,7 @@ export async function runPanelOrchestrator(): Promise<void> {
         receipt = isAllowedComfyuiSecretKey(key)
           ? setComfyuiSecret(key, value.trim())
           : setAgentSecret(key, value.trim());
-        logger.info(`[panel-orchestrator] secret set from panel Settings: ${key} (redacted)`);
+        logger.info(`[panel-orchestrator] secret set from the panel: ${key} (redacted)`);
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);
       }
@@ -6172,6 +6189,27 @@ export async function runPanelOrchestrator(): Promise<void> {
           );
         }
       })();
+      return;
+    }
+
+    // A gated CivitAI workflow file for the panel's CivitAI browser. The browser
+    // normally loads these through the pack's proxy inside ComfyUI, which knows
+    // only its own browser sign-in; the token saved in the API Keys card lives
+    // HERE. So the panel asks here when that proxy answers "sign in", and the file
+    // is fetched on this machine — the token is never sent to the ComfyUI host.
+    if (event.type === "civitai_file" && event.tab_id) {
+      const tabId = event.tab_id;
+      // Receipt first: it is how the panel tells this orchestrator from an older
+      // one that drops the frame (see civitaiFileAck).
+      bridge.push(civitaiFileAck(event as { cid?: unknown }), tabId);
+      void answerCivitaiFileFrame(
+        event as { cid?: unknown; version_id?: unknown; file_type?: unknown; format?: unknown },
+      ).then((reply) => {
+        bridge.push(reply, tabId);
+        logger.info(
+          `[panel-orchestrator] civitai_file → ${reply.ok ? `ok (${reply.bytes}B)` : `refused (${reply.code})`} (tab ${tabId.slice(0, 8)})`,
+        );
+      });
       return;
     }
 
@@ -7286,8 +7324,9 @@ export async function runPanelOrchestrator(): Promise<void> {
             // tunnel must not hand the bridge URL to a pod the user already
             // left (codex finding: the post-await guard alone couldn't stop it).
             shouldAdvertise: (t) => comfyuiUrl === t && isRemoteHttpsUrl(t),
+            // Banner only for a tunnel that passed its reachability check.
+            onReady: printSecureBridgeUrl,
           });
-          printSecureBridgeUrl(secureBridge.wssUrl);
         } catch (err) {
           logger.error(
             `[panel-orchestrator] secure bridge (cloudflared) failed: ${err instanceof Error ? err.message : String(err)}. ` +

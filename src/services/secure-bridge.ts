@@ -9,6 +9,16 @@
 //     bridge port, giving a `wss://<rand>.trycloudflare.com/?token=<token>` URL.
 //     Zero setup, but the tunnel is ephemeral (a fresh random hostname every run,
 //     "no uptime guarantee" per Cloudflare's own disclaimer for this product).
+//     cloudflared reporting a tunnel as created does not mean its hostname is
+//     live: Cloudflare can publish it minutes late. The URL is advertised at
+//     once (the panel retries by itself), but the "ready" banner waits for a
+//     reachability check, the user is told when we are waiting on Cloudflare,
+//     and a tunnel is replaced only after a long window or once it has gone away.
+//     Cloudflare also DELETES a quick tunnel that has had no connection for a
+//     while (a network drop, a sleeping laptop). cloudflared says so ("Tunnel
+//     not found") but keeps running, so that is acted on as soon as it is said:
+//     the dead URL stops being advertised and a new tunnel is requested, a
+//     bounded number of times.
 //
 //   relay (opt-in: COMFYUI_MCP_TUNNEL_BACKEND=relay + COMFYUI_MCP_RELAY_URL) —
 //     dial OUT to a self-hosted comfyui-mcp-relay (Cloudflare Worker + Durable
@@ -29,12 +39,39 @@ import { RelayClient } from "./relay-client.js";
 import { logger } from "../utils/logger.js";
 import { comfyuiFetch } from "../comfyui/fetch.js";
 import type { UiBridge } from "./ui-bridge.js";
+import { announcePairingOnce, pairingKeyFor, signBridgeUrl } from "./bridge-pairing.js";
+import {
+  localResolverSees,
+  probeTunnelOnce,
+  waitForTunnelReachable,
+  type TunnelProbeDeps,
+  type TunnelProbeResult,
+} from "./tunnel-reachability.js";
+
+/**
+ * waiting — a tunnel is open and its URL is advertised, but Cloudflare has not
+ *           been seen publishing its hostname yet. The panel cannot connect
+ *           until it does, and connects by itself when it does.
+ * ready   — the hostname is published; the bridge URL works.
+ * stalled — comfyui-mcp has stopped trying, and the user has been told once.
+ *           Either the hostname was still unpublished after every allowed tunnel
+ *           got its full window (the last tunnel stays open and advertised: it
+ *           may still come alive), or no tunnel is open at all (no replacement
+ *           could be started, or Cloudflare kept deleting them) and nothing is
+ *           advertised.
+ * stopped — torn down.
+ */
+export type SecureBridgeStatus = "waiting" | "ready" | "stalled" | "stopped";
 
 export interface SecureBridge {
-  /** The wss URL the panel connects to (token embedded). */
-  wssUrl: string;
-  /** Re-advertise to the (possibly retargeted) pod. Safe to call repeatedly. */
+  /** The wss URL the panel connects to (token embedded): the URL of whichever
+   *  tunnel is open right now, published yet or not. Changes when a quick tunnel
+   *  is replaced; empty only if no tunnel is open. */
+  readonly wssUrl: string;
+  /** Re-advertise to the (possibly retargeted) pod. Safe to call repeatedly.
+   *  Resolves false without contacting the pod if no tunnel is open. */
   advertise(comfyuiUrl: string): Promise<boolean>;
+  status(): SecureBridgeStatus;
   /** Tear down the cloudflared tunnel. Idempotent. */
   stop(): void;
 }
@@ -75,8 +112,23 @@ export async function advertiseBridge(
   } catch {
     return false;
   }
-  const body: { url: string; local_url?: string } = { url: wssUrl };
+  const body: { url: string; local_url?: string; sig?: string } = { url: wssUrl };
   if (localUrl) body.local_url = localUrl;
+  // A public wss:// bridge is only used by the pod's panel when it carries a proof
+  // signed with the pairing key the user carried to that pod (see bridge-pairing.ts).
+  // Loopback ws:// advertisements need none — they never leave this machine.
+  if (wssUrl.startsWith("wss://")) {
+    const key = pairingKeyFor(comfyuiUrl);
+    if (key) {
+      body.sig = signBridgeUrl(key, wssUrl);
+      announcePairingOnce(comfyuiUrl, key);
+    } else {
+      logger.warn(
+        "[secure-bridge] could not create/read the bridge pairing key " +
+          "(~/.comfyui-mcp/bridge-pairing.json) — the pod's panel will refuse the advertised bridge",
+      );
+    }
+  }
   for (let attempt = 0; attempt < 3; attempt += 1) {
     // Re-check per attempt: the target may have moved DURING the retry sequence
     // — a stale pod must never receive the bridge URL (codex finding).
@@ -209,6 +261,197 @@ export interface SetupSecureBridgeOpts {
   /** Loopback `ws://127.0.0.1:<bound-port>` so the pack's `/bridge_url` can
    *  follow the orchestrator off 9180 (#2030, panel#1596). */
   localUrl?: string;
+  /** Called each time a bridge URL is shown to be usable: once the first
+   *  tunnel's hostname is published, and again with the new URL after a quick
+   *  tunnel has been replaced. Never called while Cloudflare has yet to publish
+   *  the hostname, so a "ready" banner hung on it never describes a URL that
+   *  does not resolve. */
+  onReady?: (wssUrl: string) => void;
+  /** Quick-tunnel reachability tuning and test seams (cloudflared backend only). */
+  tunnelWatch?: QuickTunnelWatchOptions;
+}
+
+export interface QuickTunnelWatchOptions {
+  /** Starts cloudflared. Defaults to startQuickTunnel. */
+  startTunnel?: (port: number, host: string) => Promise<QuickTunnel>;
+  /** DNS / HTTP / sleep used by the reachability probe. */
+  probe?: Partial<TunnelProbeDeps>;
+  /** How long a tunnel may stay unpublished before the user is told, once, that
+   *  comfyui-mcp is waiting on Cloudflare. */
+  noticeAfterMs?: number;
+  /** How long a tunnel is given before it is replaced with a new one. Long on
+   *  purpose: see QUICK_TUNNEL_WATCH_DEFAULTS. */
+  recreateAfterMs?: number;
+  /** Tunnels tried in a row (the first one included) before the user is told
+   *  that Cloudflare is not publishing any of them. */
+  maxTunnelAttempts?: number;
+  /** How often a ready (or stalled) tunnel is re-checked. */
+  healthIntervalMs?: number;
+  /** How long a ready tunnel may fail its re-check before it is called gone. */
+  healthConfirmWindowMs?: number;
+  /** Pause after cloudflared fails to start, before the next attempt. Doubles
+   *  with each failure in a row. */
+  startRetryDelayMs?: number;
+  /** How many tunnels that Cloudflare DELETED are replaced within
+   *  `deletedReplaceWindowMs` before comfyui-mcp stops asking for more. */
+  deletedReplaceLimit?: number;
+  /** The rolling window `deletedReplaceLimit` is counted over. */
+  deletedReplaceWindowMs?: number;
+  /** Pause before the second replacement of a deleted tunnel within the window
+   *  (the first is immediate). Doubles for each one after that. */
+  deletedReplaceBackoffMs?: number;
+}
+
+/**
+ * A quick tunnel's hostname normally resolves a second or two after cloudflared
+ * reports it. When Cloudflare is slow it has been seen taking more than six
+ * minutes, and the tunnel then worked: an unpublished tunnel is late, not dead.
+ * Replacing one only restarts the wait (and spends quick-tunnel quota, which
+ * Cloudflare rate-limits), so a tunnel gets ten minutes before it is replaced,
+ * and the user hears about the wait long before that.
+ */
+export const QUICK_TUNNEL_WATCH_DEFAULTS = {
+  noticeAfterMs: 25_000,
+  recreateAfterMs: 10 * 60_000,
+  maxTunnelAttempts: 3,
+  healthIntervalMs: 30_000,
+  healthConfirmWindowMs: 60_000,
+  // Cloudflare rate-limits quick-tunnel creation (HTTP 429); asking again at
+  // once only digs the hole deeper.
+  startRetryDelayMs: 10_000,
+  // A tunnel Cloudflare deleted is replaced at once: cloudflared can only have
+  // been told "Tunnel not found" by the edge, so the network is back. A second
+  // deletion soon after means the connection is still flapping, so that
+  // replacement waits 30 s and a third 60 s. A fourth inside half an hour is
+  // not replaced: every replacement is a new quick tunnel, and those are the
+  // thing Cloudflare rate-limits per IP.
+  deletedReplaceLimit: 3,
+  deletedReplaceWindowMs: 30 * 60_000,
+  deletedReplaceBackoffMs: 30_000,
+} as const;
+
+/** "25 seconds", "4 minutes": a duration a person can read in a log line. */
+function describeDuration(ms: number): string {
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  if (seconds < 90) return `${seconds} second${seconds === 1 ? "" : "s"}`;
+  const minutes = Math.round(seconds / 60);
+  return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+}
+
+// The messages below name the tunnel by hostname only. The bridge token and
+// the full URL never appear in them.
+
+/** Said once when Cloudflare has deleted the tunnel that was in use. */
+export function quickTunnelDeletedMessage(o: {
+  host: string;
+  /** 0: the replacement is requested straight away. */
+  retryInMs: number;
+}): string {
+  const next =
+    o.retryInMs > 0
+      ? `will request a new tunnel in ${describeDuration(o.retryInMs)}`
+      : `is requesting a new tunnel now`;
+  return (
+    `[secure-bridge] Cloudflare deleted quick tunnel ${o.host} (cloudflared reports "Tunnel not found"; this ` +
+    `usually follows a network drop or the machine sleeping). Its URL will not work again, so comfyui-mcp has ` +
+    `stopped advertising it and ${next}. Nothing needs doing: the pod's panel ` +
+    `reconnects by itself once the new URL is advertised.`
+  );
+}
+
+/** The one message a user gets when deleted tunnels are no longer replaced. */
+export function quickTunnelDeletedGaveUpMessage(o: {
+  host: string;
+  /** Deletions inside the window, this one included. */
+  deletions: number;
+  windowMs: number;
+}): string {
+  return (
+    `[secure-bridge] Cloudflare has deleted this session's quick tunnel ${o.deletions} times in the last ` +
+    `${describeDuration(o.windowMs)} (last: ${o.host}). comfyui-mcp has stopped requesting replacements: ` +
+    `Cloudflare rate-limits new quick tunnels, and asking for more would get this machine refused. No tunnel ` +
+    `is open now, so nothing is advertised and the pod's panel cannot connect. What to do: check that this ` +
+    `machine's network connection is stable and that it is not going to sleep, then stop comfyui-mcp and run ` +
+    `the same connect command again to get a new tunnel. If this keeps happening, a self-hosted relay keeps ` +
+    `one address across network drops: COMFYUI_MCP_TUNNEL_BACKEND=relay with COMFYUI_MCP_RELAY_URL ` +
+    `(docs: self-hosted-relay).`
+  );
+}
+
+/** Said once, early, while a new tunnel's hostname is not published yet. */
+export function quickTunnelWaitingMessage(host: string): string {
+  return (
+    `[secure-bridge] waiting on Cloudflare: quick tunnel ${host} is created, but Cloudflare has not published ` +
+    `its hostname yet. This can take several minutes. Nothing needs doing: the tunnel stays open, and the pod's ` +
+    `panel will connect by itself once the hostname is published. Restarting comfyui-mcp will not speed this up ` +
+    `(a restart starts the wait over with a new tunnel).`
+  );
+}
+
+/** Said once when a tunnel the user was told to wait for becomes reachable. */
+export function quickTunnelReachableMessage(o: {
+  host: string;
+  /** Time from the tunnel's creation to the first successful check. */
+  waitedMs: number;
+  /** false: the resolver this machine uses still answers "not found". */
+  localResolverSees: boolean | undefined;
+}): string {
+  const cache =
+    o.localResolverSees === false
+      ? `The DNS resolver this machine uses still has its earlier "not found" answer cached, so a browser here ` +
+        `may need another minute or two before the panel connects; that clears by itself.`
+      : `A browser that looked the name up before it existed may keep its "not found" answer for another minute ` +
+        `or two; the panel connects by itself after that.`;
+  return (
+    `[secure-bridge] quick tunnel ${o.host} is reachable now (Cloudflare published its hostname about ` +
+    `${describeDuration(o.waitedMs)} after the tunnel was created). ${cache}`
+  );
+}
+
+/**
+ * The one message a user gets when Cloudflare published none of the tunnels
+ * within their windows (or no tunnel could be kept open at all).
+ */
+export function quickTunnelStalledMessage(o: {
+  host: string;
+  /** Tunnels cloudflared actually created and that then stayed unpublished. */
+  tunnelsTried: number;
+  /** The window each tunnel was given. */
+  perTunnelMs: number;
+  /** true when a tunnel that had been working went away first. */
+  replacing: boolean;
+  /** true when the last tunnel is still open and advertised. */
+  tunnelKept: boolean;
+  /** Set when the last attempt failed to start cloudflared at all. */
+  startError?: string;
+}): string {
+  const tried =
+    `${o.tunnelsTried} tunnel${o.tunnelsTried === 1 ? "" : "s"} tried, about ${describeDuration(o.perTunnelMs)} each` +
+    (o.host ? `; last: ${o.host}` : "");
+  let what: string;
+  if (o.tunnelsTried === 0) {
+    what = o.replacing
+      ? `the cloudflared quick tunnel stopped being reachable, and no replacement could be started`
+      : `no cloudflared quick tunnel could be kept running`;
+  } else if (o.replacing) {
+    what =
+      `the cloudflared quick tunnel stopped being reachable, and Cloudflare has still not published the ` +
+      `hostname of a replacement (${tried})`;
+  } else {
+    what = `the cloudflared quick tunnel was created, but Cloudflare has still not published its hostname (${tried})`;
+  }
+  const startNote = o.startError ? ` The last attempt could not start cloudflared: ${o.startError}.` : "";
+  const now = o.tunnelKept
+    ? `comfyui-mcp keeps the last tunnel open and advertised, so the pod's panel connects by itself if the ` +
+      `hostname does appear.`
+    : `No tunnel is open now, so nothing is advertised; restart comfyui-mcp to try again.`;
+  return (
+    `[secure-bridge] ${what}.${startNote} This is on Cloudflare's side (quick tunnels come with no uptime ` +
+    `guarantee), not a problem with your pod or your network. ${now} If you would rather not wait: ` +
+    `(1) restart with --insecure-bridge (or COMFYUI_MCP_INSECURE_BRIDGE=1) if your browser runs on the same ` +
+    `machine as comfyui-mcp, or reaches it over a port-forward; (2) use a self-hosted relay: ` +
+    `COMFYUI_MCP_TUNNEL_BACKEND=relay with COMFYUI_MCP_RELAY_URL (docs: self-hosted-relay).`
+  );
 }
 
 /**
@@ -312,41 +555,122 @@ async function setupRelayBridge(opts: SetupSecureBridgeOpts): Promise<SecureBrid
     return ok;
   };
 
+  opts.onReady?.(wssUrl);
+
   if (!opts.shouldAdvertise || opts.shouldAdvertise(comfyuiUrl)) {
     await advertise(comfyuiUrl);
   }
 
+  let stopped = false;
   return {
     wssUrl,
     advertise,
-    stop: () => client.stop(),
+    status: () => (stopped ? "stopped" : "ready"),
+    stop: () => {
+      stopped = true;
+      client.stop();
+    },
   };
 }
 
 /**
- * Open a cloudflared tunnel to the loopback bridge and advertise the resulting
- * wss URL to the pod. Throws if the tunnel can't come up (caller decides whether
- * to fall back to the plain ws bridge or fail).
+ * Open a cloudflared quick tunnel to the loopback bridge and advertise its wss
+ * URL to the pod.
+ *
+ * Throws only if cloudflared cannot be started at all (caller decides whether to
+ * fall back to the plain ws bridge or fail). Everything after that runs in the
+ * background, so a slow tunnel never delays start-up:
+ *
+ *   - the URL is advertised at once, and stays advertised: the panel retries by
+ *     itself and connects the moment the hostname exists;
+ *   - the hostname is probed until Cloudflare publishes it (tunnel-reachability.ts).
+ *     Only then is onReady called, so the "ready" banner never describes a URL
+ *     that does not resolve. If that takes more than a few seconds the user is
+ *     told once that we are waiting on Cloudflare, and once more when it is up;
+ *   - an unpublished tunnel is LATE, not dead, so it is kept. Only after a long
+ *     window is it replaced, a bounded number of times;
+ *   - if none is published, ONE message says so; the last tunnel stays open and
+ *     advertised, and is still picked up if it comes alive;
+ *   - a ready tunnel is re-checked on a slow timer, and one that goes away is
+ *     reported once and replaced;
+ *   - a tunnel cloudflared reports as deleted by Cloudflare ("Tunnel not found")
+ *     is dropped the moment it says so, whatever state the bridge is in: its URL
+ *     is no longer advertised, one line says what happened, and a new tunnel is
+ *     requested. That is rationed (see QUICK_TUNNEL_WATCH_DEFAULTS); past the
+ *     ration ONE message says so and what to do.
+ *
+ * It never switches to the plain ws bridge by itself: that stays the user's call.
  */
 async function setupCloudflaredBridge(opts: SetupSecureBridgeOpts): Promise<SecureBridge> {
-  const { bridgePort, comfyuiUrl, token } = opts;
-  // 127.0.0.1 (not localhost) — the bridge is IPv4 loopback-bound.
-  const tunnel: QuickTunnel = await startQuickTunnel(bridgePort, "127.0.0.1");
-  // Safety net: kill the tunnel on any process exit (e.g. the orchestrator's
-  // uncaughtException → process.exit(1) path, which bypasses the graceful
-  // shutdown that also calls stop()). Idempotent. Does not fire on SIGKILL.
-  process.once("exit", () => {
+  const { bridgePort, token } = opts;
+  const watch = { ...QUICK_TUNNEL_WATCH_DEFAULTS, ...opts.tunnelWatch };
+  const startTunnel = opts.tunnelWatch?.startTunnel ?? startQuickTunnel;
+  const probeDeps = opts.tunnelWatch?.probe;
+
+  let state: SecureBridgeStatus = "waiting";
+  /** Whichever cloudflared is running right now, published or not. */
+  let live: QuickTunnel | null = null;
+  /** Its wss URL: what gets advertised. Empty only when no tunnel is open. */
+  let liveUrl = "";
+  let liveSince = 0;
+  /** The user has been told we are waiting and is owed the "reachable now" line. */
+  let saidWaiting = false;
+  let lastTarget = opts.comfyuiUrl;
+  let healthTimer: ReturnType<typeof setInterval> | null = null;
+  let checking = false;
+  /** When Cloudflare deleted a tunnel of ours and it was replaced; oldest first. */
+  let deletedAt: number[] = [];
+
+  const isStopped = (): boolean => state === "stopped";
+  const quietStop = (t: QuickTunnel | null): void => {
     try {
-      tunnel.stop();
+      t?.stop();
     } catch {
       // already gone
     }
-  });
-  const wssUrl = toWssUrl(tunnel.url, token);
-  logger.info(`[secure-bridge] bridge exposed securely at ${maskToken(wssUrl)}`);
+  };
+  const adopt = (t: QuickTunnel): void => {
+    const url = toWssUrl(t.url, token);
+    live = t;
+    liveUrl = url;
+    liveSince = Date.now();
+    t.onGone?.(() => onTunnelDeleted(t));
+  };
+  const stopLive = (): void => {
+    const t = live;
+    live = null;
+    liveUrl = "";
+    quietStop(t);
+  };
+  const exited = (t: QuickTunnel): boolean => t.getState().status !== "running";
+  const hostOf = (t: QuickTunnel): string => {
+    try {
+      return new URL(t.url).hostname;
+    } catch {
+      return "";
+    }
+  };
+
+  // 127.0.0.1 (not localhost) — the bridge is IPv4 loopback-bound.
+  const first: QuickTunnel = await startTunnel(bridgePort, "127.0.0.1");
+  try {
+    adopt(first);
+  } catch (err) {
+    quietStop(first);
+    throw err;
+  }
+  // Safety net: kill the tunnel on any process exit (e.g. the orchestrator's
+  // uncaughtException → process.exit(1) path, which bypasses the graceful
+  // shutdown that also calls stop()). Idempotent. Does not fire on SIGKILL.
+  process.once("exit", stopLive);
 
   const advertise = async (target: string): Promise<boolean> => {
-    const ok = await advertiseBridge(target, wssUrl, opts.shouldAdvertise, opts.localUrl);
+    lastTarget = target;
+    // Advertised whether or not the hostname is published yet: the panel keeps
+    // retrying, so it connects by itself as soon as the name exists.
+    const url = liveUrl;
+    if (isStopped() || !url) return false;
+    const ok = await advertiseBridge(target, url, opts.shouldAdvertise, opts.localUrl);
     if (ok) {
       logger.info(`[secure-bridge] advertised the secure bridge URL to the pod panel`);
     } else {
@@ -357,20 +681,277 @@ async function setupCloudflaredBridge(opts: SetupSecureBridgeOpts): Promise<Secu
     }
     return ok;
   };
+  const advertiseNow = (): void => {
+    if (!opts.shouldAdvertise || opts.shouldAdvertise(lastTarget)) void advertise(lastTarget);
+  };
 
-  if (!opts.shouldAdvertise || opts.shouldAdvertise(comfyuiUrl)) {
-    await advertise(comfyuiUrl);
+  const pause = (ms: number): Promise<void> =>
+    probeDeps?.sleep
+      ? probeDeps.sleep(ms)
+      : new Promise<void>((resolve) => {
+          setTimeout(resolve, ms).unref?.();
+        });
+
+  const stopHealth = (): void => {
+    if (healthTimer) clearInterval(healthTimer);
+    healthTimer = null;
+  };
+
+  /**
+   * cloudflared has been told by Cloudflare that `tunnel` no longer exists.
+   * Runs synchronously from cloudflared's own log line, in any state.
+   *
+   * Dropping the tunnel here, before anything is awaited, is what keeps this
+   * from racing the other two paths that replace tunnels: an establish() or a
+   * healthCheck() that was mid-wait on this tunnel finds `live` changed when it
+   * wakes and returns without acting.
+   */
+  function onTunnelDeleted(tunnel: QuickTunnel): void {
+    if (isStopped() || live !== tunnel) return; // one we had already let go of
+    const host = hostOf(tunnel) || "(unknown host)";
+    state = "waiting";
+    stopHealth();
+    stopLive(); // from here there is no URL: advertise() sends nothing
+
+    const now = Date.now();
+    deletedAt = deletedAt.filter((at) => now - at < watch.deletedReplaceWindowMs);
+    if (deletedAt.length >= watch.deletedReplaceLimit) {
+      state = "stalled";
+      logger.error(
+        quickTunnelDeletedGaveUpMessage({
+          host,
+          deletions: deletedAt.length + 1,
+          windowMs: watch.deletedReplaceWindowMs,
+        }),
+      );
+      return;
+    }
+    const retryInMs = deletedAt.length === 0 ? 0 : watch.deletedReplaceBackoffMs * 2 ** (deletedAt.length - 1);
+    deletedAt.push(now);
+    logger.warn(quickTunnelDeletedMessage({ host, retryInMs }));
+    void (async () => {
+      if (retryInMs > 0) await pause(retryInMs);
+      if (state !== "waiting" || live) return;
+      await establish(null, true);
+    })().catch((err: unknown) => {
+      logger.warn(`[secure-bridge] replacing the deleted tunnel failed unexpectedly: ${(err as Error).message}`);
+    });
   }
 
-  return {
-    wssUrl,
-    advertise,
-    stop: () => {
-      try {
-        tunnel.stop();
-      } catch {
-        // already gone
+  /** The live tunnel answered (or this machine cannot tell): call it usable. */
+  const becomeReady = async (tunnel: QuickTunnel, host: string, result: TunnelProbeResult): Promise<void> => {
+    state = "ready";
+    if (result.state === "unknown") {
+      // This machine could not see the tunnel either way (no direct DNS or
+      // HTTPS out, a mandatory proxy…). That says nothing about the tunnel, so
+      // behave as before this check existed and let the panel try it.
+      logger.warn(
+        `[secure-bridge] could not confirm from this machine that quick tunnel ${host || "(unknown host)"} ` +
+          `is reachable (${result.detail}) — treating it as usable`,
+      );
+    }
+    logger.info(`[secure-bridge] bridge exposed securely at ${maskToken(liveUrl)}`);
+    if (saidWaiting && result.state === "reachable") {
+      saidWaiting = false;
+      const waitedMs = Date.now() - liveSince;
+      const sees = await localResolverSees(host, probeDeps);
+      if (isStopped() || live !== tunnel) return;
+      logger.info(quickTunnelReachableMessage({ host, waitedMs, localResolverSees: sees }));
+    }
+    saidWaiting = false;
+    try {
+      opts.onReady?.(liveUrl);
+    } catch (err) {
+      logger.warn(`[secure-bridge] onReady handler failed: ${(err as Error).message}`);
+    }
+    startHealth();
+  };
+
+  /**
+   * Wait for `initial` (or a freshly started tunnel) to be published, replacing
+   * it only after its full window, up to the attempt limit. Ends in "ready" or
+   * "stalled"; never throws.
+   */
+  const establish = async (initial: QuickTunnel | null, replacing: boolean): Promise<void> => {
+    const max = watch.maxTunnelAttempts;
+    let lastHost = "";
+    let startError: string | undefined;
+    let startFailures = 0;
+    let tunnelsTried = 0;
+    for (let attempt = 1; attempt <= max; attempt += 1) {
+      if (isStopped()) return;
+      const next = attempt < max ? ` — requesting a new tunnel (attempt ${attempt + 1}/${max})` : "";
+      let tunnel = attempt === 1 ? initial : null;
+      if (!tunnel) {
+        let started: QuickTunnel | null = null;
+        try {
+          started = await startTunnel(bridgePort, "127.0.0.1");
+          if (isStopped()) {
+            quietStop(started);
+            return;
+          }
+          adopt(started);
+          tunnel = started;
+          startError = undefined;
+          startFailures = 0;
+        } catch (err) {
+          quietStop(started);
+          startError = err instanceof Error ? err.message : String(err);
+          logger.warn(
+            `[secure-bridge] could not start a new quick tunnel (attempt ${attempt}/${max}): ${startError}`,
+          );
+          // Each failure in a row waits twice as long as the one before: a
+          // refusal is most often Cloudflare's rate limit (HTTP 429).
+          startFailures += 1;
+          if (attempt < max) await pause(watch.startRetryDelayMs * 2 ** (startFailures - 1));
+          continue;
+        }
       }
+      const current = tunnel;
+      const host = hostOf(current);
+      lastHost = host || lastHost;
+      logger.info(
+        `[secure-bridge] quick tunnel ${host || "(unknown host)"} created — checking that Cloudflare has ` +
+          `published its hostname`,
+      );
+      advertiseNow();
+
+      const result: TunnelProbeResult = host
+        ? await waitForTunnelReachable(host, {
+            windowMs: watch.recreateAfterMs,
+            deps: probeDeps,
+            isCancelled: () => isStopped() || exited(current),
+            // Once per establish(): a replacement is announced by the line that
+            // requested it, not by a second "waiting" notice.
+            slowAfterMs: saidWaiting ? undefined : watch.noticeAfterMs,
+            onSlow: () => {
+              saidWaiting = true;
+              logger.warn(quickTunnelWaitingMessage(host));
+            },
+          })
+        : { state: "unknown", detail: "the tunnel URL could not be parsed" };
+      if (isStopped() || live !== current) return;
+
+      if (result.state !== "reachable" && exited(current)) {
+        // cloudflared itself went away: there is nothing left to wait for.
+        stopLive();
+        logger.warn(
+          `[secure-bridge] cloudflared for quick tunnel ${host || "(unknown host)"} exited before its ` +
+            `hostname was published${next}`,
+        );
+        continue;
+      }
+      if (result.state !== "unpublished") {
+        await becomeReady(current, host, result);
+        return;
+      }
+
+      tunnelsTried += 1;
+      saidWaiting = true;
+      if (attempt < max) {
+        logger.warn(
+          `[secure-bridge] quick tunnel ${host} is still not published after ` +
+            `${describeDuration(watch.recreateAfterMs)} (${result.detail})${next}; the wait starts over`,
+        );
+        stopLive();
+      }
+      // The last tunnel is kept: it stays advertised and may still come alive.
+    }
+    if (isStopped()) return;
+    state = "stalled";
+    logger.error(
+      quickTunnelStalledMessage({
+        host: lastHost,
+        tunnelsTried,
+        perTunnelMs: watch.recreateAfterMs,
+        replacing,
+        tunnelKept: live !== null,
+        startError,
+      }),
+    );
+    if (live) startHealth();
+  };
+
+  /** One cheap look at the live tunnel on the slow timer. */
+  const healthCheck = async (): Promise<void> => {
+    if ((state !== "ready" && state !== "stalled") || checking || !live) return;
+    checking = true;
+    const tunnel = live;
+    const host = hostOf(tunnel);
+    const label = host || "(unknown host)";
+    try {
+      if (state === "stalled") {
+        // Still hoping the last tunnel comes alive; pick it up if it does.
+        if (exited(tunnel)) {
+          stopHealth();
+          stopLive();
+          logger.warn(
+            `[secure-bridge] cloudflared for quick tunnel ${label} exited; nothing is advertised now — ` +
+              `restart comfyui-mcp to try again`,
+          );
+          return;
+        }
+        if (!host) return;
+        const once = await probeTunnelOnce(host, probeDeps);
+        if ((state as SecureBridgeStatus) !== "stalled" || live !== tunnel) return;
+        if (once.state === "reachable") await becomeReady(tunnel, host, once);
+        return;
+      }
+
+      let reason = "";
+      if (exited(tunnel)) {
+        reason = "cloudflared exited";
+      } else if (host) {
+        const once = await probeTunnelOnce(host, probeDeps);
+        if (once.state === "unpublished") {
+          // One bad look is not a verdict — keep looking for a while first.
+          const confirm = await waitForTunnelReachable(host, {
+            windowMs: watch.healthConfirmWindowMs,
+            deps: probeDeps,
+            isCancelled: () => state !== "ready" || exited(tunnel),
+          });
+          if (exited(tunnel)) reason = "cloudflared exited";
+          else if (confirm.state === "unpublished") reason = confirm.detail;
+        }
+      }
+      if (!reason || (state as SecureBridgeStatus) !== "ready" || live !== tunnel) return;
+      // Said once: `state` leaves "ready" here, so no later heartbeat or health
+      // tick can reach this line for the same tunnel.
+      logger.warn(
+        `[secure-bridge] quick tunnel ${label} is no longer reachable (${reason}) — requesting a replacement`,
+      );
+      state = "waiting";
+      stopHealth();
+      stopLive();
+      await establish(null, true);
+    } catch (err) {
+      logger.warn(`[secure-bridge] tunnel health check failed: ${(err as Error).message}`);
+    } finally {
+      checking = false;
+    }
+  };
+
+  function startHealth(): void {
+    stopHealth();
+    healthTimer = setInterval(() => void healthCheck(), watch.healthIntervalMs);
+    healthTimer.unref?.();
+  }
+
+  void establish(first, false).catch((err: unknown) => {
+    logger.warn(`[secure-bridge] tunnel check failed unexpectedly: ${(err as Error).message}`);
+  });
+
+  return {
+    get wssUrl() {
+      return liveUrl;
+    },
+    advertise,
+    status: () => state,
+    stop: () => {
+      state = "stopped";
+      stopHealth();
+      stopLive();
+      process.off("exit", stopLive);
     },
   };
 }

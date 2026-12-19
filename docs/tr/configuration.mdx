@@ -141,6 +141,15 @@ olarak [@picoSols](https://github.com/picoSols) tarafından katkılandı.
 
 ## Token'lar
 
+Agent Panel'de bu iki token'ı **API Keys** kartına kaydedin: panelin bağlantı menüsünü
+açın (panelin üstündeki durum göstergesine tıklayın), ardından **API Keys**'e basın.
+Token'lar comfyui-mcp'nin çalıştığı makinede saklanır, yeniden başlatmadan geçerli olur
+ve onlara ihtiyaç duyan her indirmeyle birlikte gönderilir; uzak bir ComfyUI'nin panel
+paketi üzerinden yaptığı indirmeler de buna dahildir. ComfyUI ana makinesine asla
+yazılmazlar. 0.15.189 ve daha eski panellerde ComfyUI ayarlarında ayrıca
+**Set CivitAI token…** ve **Set HuggingFace token…** düğmeleri bulunur; daha yeni
+panellerde yalnızca kart vardır. Panel olmadan aşağıdaki ortam değişkenlerini ayarlayın.
+
 <ParamField path="CIVITAI_API_TOKEN" type="string">
   CivitAI API token'ı. Kısıtlı/erken erişim indirmeleri için kullanılır. Bir
   bearer başlığı olarak gönderilir (asla URL'lerde değil).
@@ -282,6 +291,13 @@ npx -y comfyui-mcp@latest connect
   köprü çerçevesiyle **canlı** olarak geçersiz kılar — yeniden bağlanma gerekmez
   — ve bu ortam değerinin önüne geçer.
 </ParamField>
+<ParamField path="COMFYUI_MCP_MAX_TOOL_ROUNDS" type="number" default="unlimited (cloud) / 32 (local)">
+  Süreç içi ajan hatları (ChatGPT girişi, Grok, OpenRouter, özel uç nokta, GLM, Moonshot, Ollama, LM Studio,
+  llama.cpp) için tur başına araç turu üst sınırı. Varsayılan olarak bulut hatlarında **sınır yoktur**, yerel
+  çalışma ortamları (Ollama, LM Studio, llama.cpp) **32** turdan sonra durur. Pozitif bir tam sayı tüm hatları
+  bu sayıyla sınırlar; `0` sınırı her yerde kaldırır. Paneldeki Durdur düğmesi turu istediğiniz an bitirir.
+  Claude, Codex ve Gemini kendi CLI'larında çalıştığı için etkilenmez.
+</ParamField>
 
 ### Güvenli köprü (uzak/bulut pod sürmek)
 
@@ -293,6 +309,49 @@ istem olmadan, herhangi bir tarayıcıda çalışır. Tam anlatım için
 [Bulut dağıtımı](/docs/tr/cloud-deployment), varsayılan cloudflared hızlı tüneli
 yerine kendi tünel altyapınızı çalıştırmak için
 [Kendi barındırdığınız röle](/docs/tr/self-hosted-relay) sayfalarına bakın.
+
+#### Bir pod'un panelini eşleştirme (pod başına bir kez)
+
+Tünel URL'sinin pod'a duyurulması kimlik doğrulamasızdır — pod'un ComfyUI'sine
+erişebilen herkes kendi URL'sini gönderebilir —, bu yüzden pod'un paneli yalnızca,
+sadece sizde olan bir **eşleştirme anahtarıyla** imzalanmış kanıt taşıyan duyurulmuş
+`wss://` köprülerini kullanır. `connect` bir pod'a ilk kez duyuru yaptığında bir
+eşleştirme bağlantısı yazdırır:
+
+```text
+https://<pod-id>-3000.proxy.runpod.net/#cmcp-pair=<code>
+```
+
+Bu bağlantıyı pod için kullandığınız tarayıcıda bir kez açın. Kod, tarayıcıların
+sunucuya asla göndermediği URL parçasında (fragment) durur; panel onu o pod için
+kaydeder ve adres çubuğundan kaldırır. Pod'u başka bir yoldan açtıysanız Agent Panel'in
+bağlantı menüsünü açın (panelin üstündeki durum göstergesine tıklayın) ve kodu ya da
+bağlantının tamamını en üstteki eşleştirme kartına yapıştırın. Eşleştirilmeyi bekleyen
+bir pod'da menü kendiliğinden açılır. 0.15.189 ve daha eski panellerde bu alan
+**Settings → Advanced → Pairing code** altındadır. Anahtar pod başına
+`~/.comfyui-mcp/bridge-pairing.json` dosyasında (mod 0600) saklanır; bu yüzden aynı
+bağlantı yeniden başlatmalardan sonra da çalışır. Yeniden eşleştirmek için pod'un
+kaydını silin.
+
+Panel eşleştirilene kadar duyurulan köprüyü reddeder, nedenini söyler ve API
+anahtarlarınızı asla bu köprü üzerinden göndermez. Eski bir comfyui-mcp'den gelen
+(kanıtsız) duyuru da reddedilir ve comfyui-mcp'yi güncellemeniz istenir. Elle
+yapıştırılan bir Bridge URL (**Settings → Advanced → Bridge URL**) ve yerel
+`ws://127.0.0.1` köprüleri eşleştirme gerektirmez.
+
+#### Cloudflare hızlı tüneli yayımlamakta geciktiğinde
+
+cloudflared, Cloudflare ana makine adını yayımlamadan önce hızlı tünelin oluşturulduğunu bildirir. Ad genellikle bir iki saniye sonra çözümlenir. Bazen bu birkaç dakika sürer; o zamana kadar köprü URL'si çözümlenmez ve panel bağlanamaz. Bu sürede tünel ölü değildir; bu yüzden `connect` onu açık tutar ve URL'sini pod'a duyurmaya devam eder: panel yeniden dener ve ana makine adı ortaya çıkar çıkmaz kendiliğinden bağlanır.
+
+`connect` her yeni tüneli arka planda denetler (bölgenin kendi ad sunucularında bir DNS sorgusu, ardından tünel üzerinden yerel köprüye bir istek) ve "secure panel bridge ready" başlığını ancak bu denetim geçince yazdırır. Ana makine adı yaklaşık 25 saniye sonra hâlâ yayımlanmamışsa günlük bunu bir kez bildirir:
+
+```text
+[secure-bridge] waiting on Cloudflare: quick tunnel <name>.trycloudflare.com is created, but Cloudflare has not published its hostname yet. This can take several minutes. Nothing needs doing: the tunnel stays open, and the pod's panel will connect by itself once the hostname is published. Restarting comfyui-mcp will not speed this up (a restart starts the wait over with a new tunnel).
+```
+
+Çalışır durumda bırakın. Ana makine adı yayımlandığında ikinci bir satır gelir: `quick tunnel <name> is reachable now`. Adı çok erken sorgulamış bir tarayıcı "bulunamadı" yanıtını bir iki dakika daha saklayabilir; panel bundan sonra bağlanır. `connect` tüneli ancak ana makine adı olmadan 10 dakika geçtikten sonra, en fazla iki kez değiştirir. Üçüncü tünel de yayımlanmazsa günlük bunu bir kez bildirir (`Cloudflare has still not published its hostname`) ve son tünel, sonradan ortaya çıkma ihtimaline karşı açık ve duyurulmuş kalır. Çalışan bir tünel her 30 saniyede bir yeniden denetlenir; kaybolursa bu bir kez bildirilir ve tünel değiştirilir.
+
+`connect` kendiliğinden güvensiz köprüye asla geçmez. Beklemek istemiyorsanız `--insecure-bridge` ile yeniden başlatın (tarayıcınız comfyui-mcp ile aynı makinede çalışıyorsa ya da ona bir port yönlendirmesiyle ulaşıyorsa) veya kendi barındırdığınız bir röle kullanın (`COMFYUI_MCP_TUNNEL_BACKEND=relay`, bkz. [kendi barındırdığınız röle](/docs/tr/self-hosted-relay)). comfyui-mcp ne ad sunucularına ne de tünele doğrudan ulaşabiliyorsa (örneğin zorunlu bir proxy arkasında), durumu belirleyemez; bu durumda günlüğe `could not confirm` yazar ve tüneli kullanılabilir sayar.
 
 <ParamField path="COMFYUI_MCP_INSECURE_BRIDGE" type="boolean" default="false">
   Uzak bir https hedefi sürülürken bile güvenli tünele otomatik yükselmek yerine
