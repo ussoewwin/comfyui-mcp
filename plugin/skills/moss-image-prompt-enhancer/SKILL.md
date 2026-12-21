@@ -114,3 +114,8 @@ Return the ready-to-paste prompt (or its file) and keep the draft for
 editing. For Layout also state the required width x height outside the
 prompt; the model prompt itself does not contain these dimensions. Only the
 caption or the compiled Layout belongs in MOSS-Image's positive prompt.
+
+## Sources
+
+- **Official:** [`OpenMOSS/MOSS-Image` moss-image-prompt-enhancer skill](https://github.com/OpenMOSS/MOSS-Image/tree/main/skills/moss-image-prompt-enhancer) for the caption/Layout vocabulary and compiler semantics, and the live ComfyUI `moss t2i` server template (`ComfyUI-HSWQ-Loader-and-Tools`) for this install's node names and widget values.
+- **Empirical:** the working moss runs on this machine: the `moss t2i` template's saved widget values are misaligned and need explicit overrides, and its output filename prefix is fixed (outputs overwrite). Compiler behaviour is verified by `scripts/test_compile_prompt.py`.
