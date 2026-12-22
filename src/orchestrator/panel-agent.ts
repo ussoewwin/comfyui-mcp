@@ -24,6 +24,7 @@ import type {
   McpSdkServerConfigWithInstance,
 } from "@anthropic-ai/claude-agent-sdk";
 import { logger } from "../utils/logger.js";
+import { turnErrorMessage as dshErrorMessage } from "./dsh-errors.js";
 import {
   boundedDownloadError,
   COMPLETION_DISAGREEMENT_NOTE,
@@ -42,6 +43,7 @@ import type { SessionStore } from "./session-store.js";
 import type { AgentBackend, AgentEvent, AssistantUsage, NeutralTurn } from "./agent-backend.js";
 import { type AudioRef, dedupeAudioRefs, noAudioPartText } from "./audio-attachment.js";
 import { runErrorNotice } from "./cli-remedy.js";
+import { recoveredRun, recoverySummary, type RecoveredRun, type RecoveryFrame } from "./recovered-run-summary.js";
 import { runCompletionDirective } from "./todo-state.js";
 import { retargetIsWorthNudging, staleTargetNudge } from "./retarget-nudge.js";
 import {
@@ -223,6 +225,8 @@ export function isEffort(v: unknown): v is Effort {
 
 /** A turn-usage snapshot pushed to the panel for the context/usage meter. */
 export interface UsageStatus {
+  /** Present for ACP backends, so delayed usage cannot repaint another session. */
+  sessionId?: string;
   /** Fraction of the context window in use after the turn (0..1), if known. */
   contextPct?: number;
   /** Approximate tokens occupying the context window after the turn. */
@@ -241,7 +245,7 @@ export interface UsageStatus {
  *  authoritative `say` (carrying the same id) replaces the streamed preview. */
 export interface StreamDelta {
   /** "think" = extended-thinking text, "text" = reply text, "end" = message done. */
-  phase: "think" | "text" | "end";
+  phase: "think" | "text" | "end" | "think_end" | "process";
   /** SDK message id grouping all deltas of one assistant message. */
   id: string;
   /** The incremental text chunk (absent for phase "end"). */
@@ -293,6 +297,7 @@ export interface QueueItem {
    *  (see PanelAgent.inFlight), so this stays accurate across an interrupt or a
    *  crash re-queue. */
   completionOnly?: boolean;
+  recovery?: RecoveredRun;
   /** #1489 — this item is an injected RUN-ERROR notice. Marked so a burst of them
    *  coalesces into one turn instead of nesting: each `injectRunError` used to
    *  interrupt the live turn and RE-QUEUE it, and after the first error that live turn
@@ -642,6 +647,7 @@ export class PanelAgent {
        *  detach logic can no longer remove from held mail, so its text survives
        *  after its token has been replayed elsewhere — one completion, two turns. */
       completionOnly?: boolean;
+      recovery?: RecoveredRun;
     },
   ): void {
     if (opts?.title) this.title = opts.title;
@@ -651,6 +657,7 @@ export class PanelAgent {
       audio: opts?.audio,
       mid: opts?.mid,
       ...(opts?.completionOnly ? { completionOnly: true } : {}),
+      ...(opts?.recovery ? { recovery: opts.recovery } : {}),
       ...(opts?.eventTokens?.length ? { eventTokens: [...opts.eventTokens] } : {}),
     });
     const wake = this.waiting;
@@ -906,7 +913,7 @@ export class PanelAgent {
    * calls this for an existing agent, so we never spawn one just for an event).
    */
   injectEvent(
-    ev: {
+    ev: RecoveryFrame & {
       kind?: string;
       images?: ImageRef[];
       error?: string;
@@ -952,6 +959,18 @@ export class PanelAgent {
     if (this.closed) return false;
     let text: string | null = null;
     let images: ImageRef[] | undefined;
+    const recovery = recoveredRun(ev);
+    if (recovery) {
+      // Keep the receipt revocable until drain. No automatic media charge,
+      // user-facing wakeup or continuation directive for a backlog.
+      this.send(recoverySummary([recovery]), {
+        mid: opts?.mid,
+        completionOnly: true,
+        recovery,
+        eventTokens: opts?.eventToken ? [opts.eventToken] : undefined,
+      });
+      return true;
+    }
     if (ev.kind === "executed") {
       const imgs = ev.images ?? [];
       const correlationIsUntrusted =
@@ -1574,7 +1593,7 @@ export class PanelAgent {
   }
 
   /** End the session and release the agent (tab closed / orchestrator shutdown). */
-  async stop(): Promise<void> {
+  async stop(reportFailure = false): Promise<void> {
     this.closed = true;
     this.inFlight = null; // teardown must not leave a turn that could be re-queued
     // #468 — every run completion this agent still holds (queued-but-unread, or
@@ -1602,7 +1621,8 @@ export class PanelAgent {
     // orphaned across stop/reset/effort-restart/stopAll/shutdown. Idempotent.
     try {
       await this.backend.close?.();
-    } catch {
+    } catch (error) {
+      if (reportFailure) throw error;
       // best-effort teardown
     }
   }
@@ -1630,6 +1650,30 @@ export class PanelAgent {
     w?.();
   }
 
+  // Adjacent WebSocket frames arrive on different turns of the event loop.
+  // Wait for a short quiet period only for history. A user message or live
+  // result wakes this same waiter immediately. Never wait indefinitely on a
+  // busy connection, and do not remove items from the revocable queue here.
+  private async collectRecoveredRuns(): Promise<void> {
+    const deadline = Date.now() + 1200;
+    while (!this.closed && this.queue.length && this.queue.every((item) => item.recovery)) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return;
+      const more = await new Promise<boolean>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          resolve(true);
+        };
+        const timer = setTimeout(() => {
+          if (this.waiting === wake) this.waiting = null;
+          resolve(false);
+        }, Math.min(180, remaining));
+        this.waiting = wake;
+      });
+      if (!more) return;
+    }
+  }
+
   // The streaming "channel in": an async generator that stays open and yields a
   // user turn whenever the panel sends one. The session idles between messages
   // and wakes the moment send() pushes — solving "can't wake an idle session".
@@ -1649,6 +1693,8 @@ export class PanelAgent {
         });
       }
       if (this.closed) return;
+      if (this.queue[0]?.recovery) await this.collectRecoveredRuns();
+      if (this.closed) return;
       // Drain the WHOLE queue into ONE turn — rapid-fire follow-ups are handled
       // together (I see them all and reply once) rather than one-per-turn. Each
       // message is now actually being taken off the queue: fire onSeen for every
@@ -1660,7 +1706,11 @@ export class PanelAgent {
       }
       // Coerce each part before joining: a structured payload that slipped past
       // ingress would otherwise stringify to "[object Object]" here (#175).
-      let text = batch.map((it) => promptText(it.text)).join("\n\n");
+      const history = batch.flatMap((item) => item.recovery ? [item.recovery] : []);
+      let text = [
+        ...(history.length ? [recoverySummary(history)] : []),
+        ...batch.filter((item) => !item.recovery).map((item) => promptText(item.text)),
+      ].join("\n\n");
       // #1516 — THE PER-TURN CEILING ON AUTOMATIC PREVIEWS, and the reason it
       // lives here rather than only at injectEvent: this line is where N
       // completions become ONE turn. A per-event cap of 8 measured 32 images on
@@ -1756,7 +1806,9 @@ export class PanelAgent {
           `say plainly that the audio could not reach you on this provider.]`;
         audio = [];
       }
-      if (images.length && !this.backend.capabilities.vision) {
+      // DSH attaches an explicit, structured file reference for every missing
+      // preview and rechecks capabilities on session/model changes.
+      if (images.length && !this.backend.capabilities.vision && this.backend.id !== "dsh") {
         // Text-only backend: every non-vision adapter silently ignores image
         // refs, which reads to the user as "it ignored my screenshot". Say so
         // visibly, and tell the MODEL too so it can't pretend it saw them.
@@ -1917,6 +1969,12 @@ export class PanelAgent {
         }
       } catch (err) {
         if (this.closed) break;
+        if (this.backend.id === "dsh") {
+          // DSH reports prompt failures as terminal results. An exception
+          // here is a setup/resume failure. Let the manager retire the child
+          // and hold unsent mail without a fresh session or a prompt replay.
+          throw new Error(dshErrorMessage(err));
+        }
         const emsg = msgOf(err);
         logger.error(`[panel-agent ${this.short()}] stream error: ${emsg}`);
         // A resume whose target session is unavailable — e.g. the orchestrator was
@@ -2224,7 +2282,14 @@ export class PanelAgent {
     // covers every event type without per-case bumps.
     this.bumpIdleWatchdog();
     switch (ev.type) {
+      case "session_usage": {
+        if (this.sessionId !== ev.status.sessionId) break;
+        this.lastStatus = ev.status;
+        this.deps.onStatus?.(this.tabId, ev.status);
+        break;
+      }
       case "session": {
+        if (this.lastStatus?.sessionId && this.lastStatus.sessionId !== ev.sessionId) this.lastStatus = null;
         this.sessionId = ev.sessionId;
         if (ev.model) this.model = ev.model;
         // Pass the SDK-resolved model so the panel can correct a ready banner that
@@ -2262,6 +2327,15 @@ export class PanelAgent {
         if (!this.deps.onStream) break;
         if (this.streamMsgId) this.deps.onStream(this.tabId, { phase: "end", id: this.streamMsgId });
         this.streamMsgId = null;
+        break;
+      }
+      case "dsh_thought_end": {
+        this.deps.onStream?.(this.tabId, { phase: "think_end", id: ev.id });
+        if (this.streamMsgId === ev.id) this.streamMsgId = null;
+        break;
+      }
+      case "dsh_process": {
+        this.deps.onStream?.(this.tabId, { phase: "process", id: ev.id });
         break;
       }
       case "assistant": {
@@ -2745,7 +2819,9 @@ export class PanelAgentManager {
       mcpServers: this.opts.makeMcpServers?.(tabId) ?? this.opts.mcpServers,
       comfyuiUrl: this.opts.comfyuiUrl,
       systemAppend: this.opts.makeSystemAppend?.(tabId) ?? this.opts.systemAppend,
-      model: this.modelFor(tabId),
+      // DSH selects from its own live provider/model catalog. A Claude
+      // default is not a valid ACP route, especially on a resumed session.
+      model: backend?.id === "dsh" ? this.modelOverrideFor(tabId) ?? "" : this.modelFor(tabId),
       effort: this.effortFor(tabId),
       onSay: this.opts.onSay,
       onStream: this.opts.onStream,
@@ -3400,6 +3476,7 @@ export class PanelAgentManager {
         // that loses it can no longer be removed from held mail later, so its
         // text would outlive its token.
         ...(item.completionOnly ? { completionOnly: true } : {}),
+        ...(item.recovery ? { recovery: item.recovery } : {}),
         ...(item.eventTokens?.length ? { eventTokens: item.eventTokens } : {}),
       });
     }
@@ -3419,7 +3496,7 @@ export class PanelAgentManager {
    *  `eventToken` is only acked when the turn that delivered it ends (#468). */
   injectEvent(
     tabId: string,
-    ev: {
+    ev: RecoveryFrame & {
       kind?: string;
       images?: ImageRef[];
       error?: string;
@@ -3529,6 +3606,7 @@ export class PanelAgentManager {
           // A second consecutive failed start would otherwise return this item to
           // held mail unmarked, making its text un-removable by a later detach.
           ...(item.completionOnly ? { completionOnly: true } : {}),
+          ...(item.recovery ? { recovery: item.recovery } : {}),
           ...(item.eventTokens?.length ? { eventTokens: item.eventTokens } : {}),
         });
       }
@@ -4067,7 +4145,7 @@ export class PanelAgentManager {
     return true;
   }
 
-  async stopAll(): Promise<void> {
+  async stopAll(reportFailure = false): Promise<void> {
     this.pendingEffortRestart.clear();
     this.pendingMcpRestart.clear();
     this.pendingForkOnRestart.clear();
@@ -4086,8 +4164,10 @@ export class PanelAgentManager {
       this.detachHeldCompletions(key, "shutdown");
     }
     this.heldMessages.clear();
-    await Promise.all([...this.agents.values()].map((a) => a.stop()));
+    const outcomes = await Promise.allSettled([...this.agents.values()].map((a) => a.stop(reportFailure)));
     this.agents.clear();
+    if (reportFailure && outcomes.some(o => o.status === "rejected"))
+      throw new Error("A provider session did not close cleanly");
   }
 
   count(): number {

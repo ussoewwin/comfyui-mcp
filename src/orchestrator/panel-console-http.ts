@@ -45,6 +45,7 @@ const KNOWN_BACKENDS: string[] = [
   "chatgpt",
   "gemini",
   "antigravity",
+  "dsh",
   "grok",
   ...OPENAI_KEY_PROVIDER_IDS,
   "ollama",
@@ -784,6 +785,7 @@ function escapeHtml(s: string): string {
 }
 
 export function startPanelConsoleHttpServer(opts: {
+  stopAdmission?: import("./stop-control.js").StopAdmission;
   port: number;
   host?: string;
   bridgePort: number;
@@ -810,6 +812,7 @@ export function startPanelConsoleHttpServer(opts: {
   }
 
   const server: Server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    if (opts.stopAdmission?.admitHttp(req.method, res) === false) return;
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
     if (origin && allowedOrigins.has(origin)) {
       res.setHeader("Access-Control-Allow-Origin", origin);
@@ -1209,6 +1212,7 @@ export function startPanelConsoleHttpServer(opts: {
         stop: () =>
           new Promise((res, rej) => {
             server.close((err) => (err ? rej(err) : res()));
+            if (opts.stopAdmission?.stopping) server.closeAllConnections();
           }),
       });
     });

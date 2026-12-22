@@ -12,7 +12,8 @@
 // `normalizeObjectSchema` + `safeParseAsync` inside the SDK's own
 // `validateToolInput` — nothing here is mocked at the validation layer.
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { StopAdmission } from "../../orchestrator/stop-control.js";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -210,5 +211,81 @@ describe("panel-tools: action policy survives real MCP dispatch", () => {
     expect((denied.content as Array<{ text?: string }>)[0]?.text).toContain(
       "panel_canvas:zoom",
     );
+  });
+});
+
+describe("managed stop tracks the tool even if the client disappears", () => {
+  it.each([false, true])("retains in-flight calls through disconnect (compact=%s)", async (compact) => {
+    const server = new McpServer({ name: "panel-control", version: "1" });
+    const client = new Client({ name: "panel-control-client", version: "1" });
+    const admission = new StopAdmission();
+    const ctx = makeFakeCtx();
+    ctx.bridge.stopAdmission = admission;
+    let complete!: () => void;
+    const running = new Promise<void>(resolve => { complete = resolve; });
+    const original = ctx.call;
+    ctx.call = async (...args) => { await running; return original(...args); };
+    try {
+      registerPanelTools(server, ctx, compact);
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await server.connect(b);
+      await client.connect(a);
+      const args = { action: "fit" };
+      const pending = client.callTool(compact
+        ? { name: "call_tool", arguments: { name: "panel_canvas", args } }
+        : { name: "panel_canvas", arguments: args }).catch(() => {});
+      await vi.waitFor(() => expect(admission.pending).toBe(true));
+      await client.close();
+      await pending;
+      expect(admission.pending).toBe(true);
+      complete();
+      await vi.waitFor(() => expect(admission.pending).toBe(false));
+    } finally {
+      complete();
+      await client.close();
+      await server.close();
+    }
+  });
+});
+
+describe("compact panel MCP enforces the direct transport's boundaries", () => {
+  it("lists only permitted tools, rejects extra keys and enforces exact actions", async () => {
+    const environment = { ...process.env };
+    const server = new McpServer({ name: "panel-compact-boundaries", version: "1" });
+    const client = new Client({ name: "panel-compact-client", version: "1" });
+    const commands: unknown[] = [];
+    try {
+      process.env.COMFYUI_MCP_TOOL_ALLOW = "panel_canvas";
+      process.env.COMFYUI_MCP_TOOL_ACTION_ALLOW = "panel_canvas:fit";
+      const ctx = makeFakeCtx();
+      const original = ctx.call;
+      ctx.call = async (...args) => { commands.push(args[0]); return original(...args); };
+      registerPanelTools(server, ctx, true);
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(a), client.connect(b)]);
+      expect((await client.listTools()).tools.map(t => t.name).sort()).toEqual(["call_tool", "describe_tool", "list_tools"]);
+      const manifest = await client.callTool({ name: "list_tools", arguments: {} });
+      expect(JSON.stringify(manifest.content)).toContain("panel_canvas");
+      expect(JSON.stringify(manifest.content)).not.toContain("panel_run");
+      const call = (name: string, args: Record<string, unknown>) =>
+        client.callTool({ name: "call_tool", arguments: { name, args } });
+      const typo = await call("panel_canvas", { action: "fit", [BOGUS_KEY]: true });
+      expect(typo.isError).toBe(true);
+      expect(JSON.stringify(typo.content)).toContain(BOGUS_KEY);
+      const forbidden = await call("panel_canvas", { action: "zoom", scale: 1.5 });
+      expect(forbidden.isError).toBe(true);
+      expect(JSON.stringify(forbidden.content)).toContain("panel_canvas:zoom");
+      expect((await call("panel_run", {})).isError).toBe(true);
+      expect(commands).toHaveLength(0);
+      expect((await call("panel_canvas", { action: "fit" })).isError).not.toBe(true);
+      expect(commands).toHaveLength(1);
+    } finally {
+      for (const key of ["COMFYUI_MCP_TOOL_ALLOW", "COMFYUI_MCP_TOOL_ACTION_ALLOW"]) {
+        if (environment[key] === undefined) delete process.env[key];
+        else process.env[key] = environment[key];
+      }
+      await client.close();
+      await server.close();
+    }
   });
 });

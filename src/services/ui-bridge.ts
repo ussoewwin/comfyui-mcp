@@ -127,6 +127,8 @@ type SendCtx = {
    * (#709), which is exactly the question the resume has to ask.
    */
   issuedToTabSessionId?: string;
+  /** Conversation and pin at dispatch, before a save can change the address. */
+  saveScope?: { id: string; pin: string | null | undefined };
   /** #570 — the trusted per-instance workflow uuid this command was ISSUED FOR (the
    *  caller's intended tab), stamped onto the outgoing frame so the panel can refuse to
    *  EXECUTE it against a DIFFERENT workflow it has since switched to. Undefined for a tab
@@ -239,6 +241,8 @@ class PendingReplies extends Map<string, Pending> {
 
 interface Conn {
   sock: BridgeSocket;
+  /** Opaque, server-owned key. Same across hello frames, new on reconnect. */
+  socketKey: object;
   tabId: string;
   title: string;
   connectedAt: string;
@@ -1814,6 +1818,10 @@ export function defaultBridgeTimeoutMs(cmdName: string): number {
     : BRIDGE_DEFAULT_TIMEOUT_MS;
 }
 
+export type PanelObservation =
+  | { status: "observed"; tabId: string; generation: number }
+  | { status: "not_observed" | "ambiguous" };
+
 export interface BridgeCommand {
   cmd: string;
   [key: string]: unknown;
@@ -2429,6 +2437,18 @@ export function isMirrorSafeFrameType(frameType: string): boolean {
 }
 
 export class UiBridge {
+  /** Installed only for a parent-managed orchestrator. */
+  stopAdmission?: import("../orchestrator/stop-control.js").StopAdmission;
+
+  hasPendingWorkForStop(): boolean {
+    // Deferred permission to rebind a future request isn't queued work.
+    // A bind in progress or a command waiting for a reply is.
+    if (this.pending.size || this.preHandlerFrames.length || this.draining || this.scopeRecovery.size) return true;
+    for (const queued of this.awaitingReconnect.values()) if (queued.length) return true;
+    const cutoff = Date.now() - UiBridge.MAILBOX_TTL_MS;
+    for (const box of this.mailbox.values()) if (box.some(item => item.ts >= cutoff)) return true;
+    return false;
+  }
   /** Max EADDRINUSE retries before degrading to "panel unavailable". */
   private static readonly MAX_BIND_ATTEMPTS = 5;
   /** Backoff base; delays are 200, 400, 800, 1600, 3200ms (~6.2s total). */
@@ -2534,6 +2554,18 @@ export class UiBridge {
    * drop it while the dead turn pin is still on the tracker.
    */
   private pendingScopeRecoveryConsent = new Set<string>();
+  // The save acknowledgement may arrive before the saved route's hello. A
+  // socket-local alias lets reads work until that socket closes, at which
+  // point the old tmp: pin becomes permanently unreachable (#1001).
+  private readonly savedRoutes = new Map<string, {
+    pin: string;
+    session: string;
+    origin: string;
+    from: string;
+    route: string;
+    uuid: string;
+    expires: number;
+  }>();
   /** #884 — orchestrator-injected: normalize a hello's raw `backend` value the
    *  same way the orchestrator does (unknown/absent → the default backend), so
    *  the backend-qualified scope-buffer replay matches the conversation the
@@ -2887,6 +2919,10 @@ export class UiBridge {
    */
   private panelMessageHandler: ((event: PanelEvent) => void) | null = null;
 
+  /** Supplied only by the panel orchestrator. A standalone bridge must not
+   * identify itself as a running orchestrator to the launcher. */
+  identityProbeReply?: () => Record<string, unknown>;
+
   get onPanelMessage(): ((event: PanelEvent) => void) | null {
     return this.panelMessageHandler;
   }
@@ -3183,6 +3219,7 @@ export class UiBridge {
       host: this.host,
       verifyClient: this.token
         ? (info, cb) => {
+            if (this.stopAdmission?.stopping) return cb(false, 503, "Orchestrator stopping");
             let provided = "";
             try {
               provided =
@@ -3195,6 +3232,7 @@ export class UiBridge {
             cb(false, 401, "Unauthorized");
           }
         : (info, cb) => {
+            if (this.stopAdmission?.stopping) return cb(false, 503, "Orchestrator stopping");
             const { headers, socket } = info.req;
             if (socket.localPort && loopbackAuthorities(socket.localPort).includes(headers.host ?? "") &&
                 acceptsLocalPanelOrigin(headers.origin, this.configuredOrigins)) {
@@ -3326,6 +3364,7 @@ export class UiBridge {
         port,
         host,
         verifyClient: (info, cb) => {
+          if (this.stopAdmission?.stopping) return cb(false, 503, "Orchestrator stopping");
           let provided = "";
           try {
             provided =
@@ -3398,9 +3437,14 @@ export class UiBridge {
    *   is an authorization signal for outbound requests.
    */
   private handleConnection(sock: BridgeSocket, local = false, serverOrigin?: string): void {
+    if (this.stopAdmission?.stopping) {
+      sock.close();
+      return;
+    }
     // Track from ACCEPT, not from hello: an anonymous socket is still a socket,
     // and stop() must be able to close it (see `sockets`). Removed on close so
     // the set never outgrows the live connections.
+    const socketKey = {};
     this.sockets.add(sock);
     sock.on("close", () => this.sockets.delete(sock));
     // The connection is anonymous until its hello frame names a tab id.
@@ -3423,6 +3467,7 @@ export class UiBridge {
     let migratedLocale: Locale | undefined;
 
     sock.on("message", (buf: unknown) => {
+      if (this.stopAdmission?.stopping) return;
       const raw = String(buf);
       let msg: Record<string, unknown>;
       try {
@@ -3437,6 +3482,20 @@ export class UiBridge {
         // SECURITY (codex review): migrated_from is a SERVER-stamped field. A
         // client-supplied value would let any tab rebind another tab's agent —
         // scrub it unconditionally before the migration check below may re-add it.
+        // The pack's /status check and the CLI's launcher only ask whether
+        // this is an orchestrator. Registering them as canvases makes a single
+        // workflow ambiguous and can even displace an overlapping probe. Match
+        // only their exact handshake on an unclaimed socket, after WS auth.
+        if (!tabId && this.identityProbeReply && msg.backend === "claude" &&
+            Object.keys(msg).length === 3 &&
+            (msg.tab_id === "pack-probe" || /^launcher-probe-[0-9a-f]{16}$/.test(msg.tab_id))) {
+          try {
+            sock.send(JSON.stringify(this.identityProbeReply()));
+          } catch {
+            // Short-lived probes can hang up before the reply leaves.
+          }
+          return;
+        }
         delete (msg as Record<string, unknown>).migrated_from;
         // A single socket may RE-HELLO under a new tab id when the user switches
         // ComfyUI workflow tabs (per-workflow sessions). Drop this socket's PRIOR
@@ -3601,6 +3660,7 @@ export class UiBridge {
         this.promotedScopes.delete(tabId);
         this.conns.set(tabId, {
           sock,
+          socketKey,
           tabId,
           title: typeof msg.title === "string" && msg.title ? msg.title : "untitled",
           connectedAt: existing?.connectedAt ?? new Date().toISOString(),
@@ -3747,6 +3807,7 @@ export class UiBridge {
         // the replacement (a wrong-conversation/media delivery). For a PROVEN reconnect it
         // drops nothing, so the replay/flush proceeds exactly as before, just after the ack.
         this.deliverPanelEvent(msg as PanelEvent);
+        this.followSavedRoute(this.conns.get(tabId), msg.workflow_uuid);
         // Replay anything this tab's agent produced while the tab had no live connection
         // (its socket was re-helloed to another workflow). The panel swaps to this
         // workflow's thread synchronously, so they render + record into the RIGHT
@@ -4541,6 +4602,13 @@ export class UiBridge {
     }
   }
 
+  /** Direct registrations only. A delayed hello response must not follow a
+   * workflow alias or reach another socket that took over the same route. */
+  tabSocketKey(tabId: string): object | undefined {
+    const conn = this.conns.get(tabId);
+    return conn?.sock.readyState === WebSocket.OPEN ? conn.socketKey : undefined;
+  }
+
   /**
    * Monotonic registration generation for a currently OPEN panel connection.
    * Restart readiness snapshots this immediately before dispatch, then requires
@@ -4695,6 +4763,52 @@ export class UiBridge {
 
   /** #884 P0 — inject the orchestrator's turn-target pin (see the field doc and
    *  resolveTarget's scope branch). */
+  private rememberSavedRoute(ctx: SendCtx, served: Conn, result: unknown): void {
+    if (!ctx.saveScope) return;
+    const { id: scope, pin } = ctx.saveScope;
+    this.savedRoutes.delete(scope);
+    const session = ctx.issuedToTabSessionId;
+    if (!pin || !session || served.tabSessionId !== session || served.tabId !== ctx.tabId || served.headless) return;
+    if (!result || typeof result !== "object") return;
+    const { saved, applied, routing_key: handle, workflow_uuid: uuid } = result as Record<string, unknown>;
+    if (saved !== true || applied === false || typeof handle !== "string" ||
+        typeof uuid !== "string" || !uuid || !served.serverOrigin) return;
+    const path = handle.startsWith("wf:") ? handle.slice(3) : handle;
+    if (!path.startsWith("workflows/") || !path.endsWith(".json")) return;
+    const route = `wf:${session}:${path}`;
+    if (route === served.tabId) return;
+    this.savedRoutes.set(scope, {
+      pin, session, origin: served.serverOrigin, from: served.tabId, route, uuid, expires: Date.now() + 60_000,
+    });
+  }
+
+  private followSavedRoute(tab: Conn | undefined, advertised: unknown): void {
+    if (!tab?.tabSessionId) return;
+    for (const [scope, pending] of this.savedRoutes) {
+      if (pending.expires <= Date.now()) {
+        this.savedRoutes.delete(scope);
+        continue;
+      }
+      if (pending.session !== tab.tabSessionId) continue;
+      if (pending.from === tab.tabId && pending.origin === tab.serverOrigin &&
+          pending.uuid === advertised && !tab.headless) continue;
+      this.savedRoutes.delete(scope);
+      if (tab.headless || pending.origin !== tab.serverOrigin || pending.route !== tab.tabId ||
+          pending.uuid !== advertised) continue;
+      try {
+        // Require the original turn and both independently maintained stamps.
+        // A switch to another provider or canvas must never follow a late save.
+        if (this.resolveTabWorkflowUuid?.(scope) !== pending.uuid ||
+            this.resolveTabWorkflowUuid?.(tab.tabId) !== pending.uuid) continue;
+        this.repinScopeToWorkflow(scope, tab.tabId, {
+          savedRoute: { pin: pending.pin, uuid: pending.uuid },
+        });
+      } catch {
+        // Leave the previous binding intact when ownership cannot be verified.
+      }
+    }
+  }
+
   setScopeTargetResolver(fn: (scopeId: string) => string | null | undefined): void {
     this.scopeTargetResolver = fn;
   }
@@ -4842,6 +4956,19 @@ export class UiBridge {
    *  weaken `resolveTarget`, so multi-tab routing stays conservative. */
   resolveActiveTabId(): string {
     return this.resolveTarget().tabId;
+  }
+
+  /** External observers have no owning agent or pinned workflow. Only an
+   * interactive canvas can answer. A connection's recency is not evidence
+   * that the operator chose it. */
+  observeInteractiveCanvas(): PanelObservation {
+    const live = [...this.conns.values()].filter(c =>
+      c.sock.readyState === WebSocket.OPEN && !c.headless && !this.mirrorViewers.has(c.sock) &&
+      !isScopeAddress(c.tabId));
+    if (live.length === 0) return { status: "not_observed" };
+    const target = live.length === 1 ? live[0] : live.find(c => c.tabId === this.lastActiveTabId);
+    if (!target) return { status: "ambiguous" };
+    return { status: "observed", tabId: target.tabId, generation: target.helloGeneration };
   }
 
   /** The ComfyUI origin the given tab's browser was served from (`comfyui_url` in
@@ -6068,6 +6195,9 @@ export class UiBridge {
       // an unrelated tab reusing the id can never be granted the veto.
       const served = this.liveConnForTab(pending.ctx.tabId, sock);
       served?.provenSupportedCmds.add(pending.cmd);
+      if (pending.ctx.saveScope && served && msg.rid === rid && msg.ok === true && !replyLeavesOutcomeUnknown(msg)) {
+        this.rememberSavedRoute(pending.ctx, served, msg.result);
+      }
       this.notePromotedScope(pending.ctx.tabId, msg.result);
       this.noteSiblingSuccess(pending.ctx, rid);
       pending.resolve(msg.result);
@@ -6598,8 +6728,11 @@ export class UiBridge {
       /** Maximum bridge-owned reconnect re-dispatches for this send. The bridge
        * clamps this to its finite global bound; zero makes a read one-shot. */
       maxReconnectRetries?: number;
+      /** Observation results must never appear later in a reconnected tab. */
+      noMailbox?: boolean;
     } = {},
   ): Promise<unknown> {
+    if (this.stopAdmission?.stopping) throw new Error("The orchestrator is stopping");
     // #2955 — the issuer, read at the synchronous start of send(), before any await
     // or lane wait can change the ambient context. Opaque; see setMutationOwnership.
     const owner = this.mutationOwnerReader?.();
@@ -6630,7 +6763,7 @@ export class UiBridge {
         }
         // Offline target: buffer a finished-render delivery for reconnect instead of
         // failing, so the agent's "here's your image" isn't lost while the phone is away.
-        if (opts.tabId && UiBridge.isMailboxable(cmd)) {
+        if (opts.tabId && !opts.noMailbox && UiBridge.isMailboxable(cmd)) {
           this.storeMailbox(opts.tabId, cmd);
           return this.mailboxReceipt(opts.tabId);
         }
@@ -7111,7 +7244,7 @@ export class UiBridge {
       }
     }
     if (conn.sock.readyState !== WebSocket.OPEN) {
-      if (opts.tabId && UiBridge.isMailboxable(cmd)) {
+      if (opts.tabId && !opts.noMailbox && UiBridge.isMailboxable(cmd)) {
         this.storeMailbox(opts.tabId, cmd);
         return Promise.resolve(this.mailboxReceipt(opts.tabId));
       }
@@ -7186,7 +7319,7 @@ export class UiBridge {
         );
       }
       if (live.sock.readyState !== WebSocket.OPEN) {
-        if (opts.tabId && UiBridge.isMailboxable(cmd)) {
+        if (opts.tabId && !opts.noMailbox && UiBridge.isMailboxable(cmd)) {
           this.storeMailbox(opts.tabId, cmd);
           return Promise.resolve(this.mailboxReceipt(opts.tabId));
         }
@@ -7238,6 +7371,9 @@ export class UiBridge {
           // frame, not read back later from `conns` (by resume time the key may be
           // held by somebody else, which is the whole point of storing it).
           issuedToTabSessionId: live.tabSessionId,
+          ...((cmd.cmd === "workflow_save" || cmd.cmd === "workflow_save_as") && isScopeAddress(opts.tabId)
+            ? { saveScope: { id: opts.tabId, pin: this.scopeTargetResolver?.(opts.tabId) } }
+            : {}),
           ...(owner !== undefined ? { owner } : {}),
           // #570 — graph ops resolve from the CALLER'S intended tab (opts.tabId), NOT
           // the canonical conn.tabId: after a same-socket switch the two differ, and
@@ -8185,6 +8321,7 @@ export class UiBridge {
     // Fence FIRST, then cancel: a drain in flight must not schedule a successor
     // behind this call (codex round 4, P1).
     this.drainStopped = true;
+    this.savedRoutes.clear();
     if (this.pendingDrain) {
       clearImmediate(this.pendingDrain);
       this.pendingDrain = null;
@@ -8240,6 +8377,30 @@ export class UiBridge {
       } catch {
         // Already gone.
       }
+    }
+    if (this.stopAdmission?.stopping) {
+      const closing = [...this.sockets];
+      // Idle peers may have lost connectivity. Give the close handshake a
+      // chance before releasing any owned connections still half-open.
+      const timer = setTimeout(() => {
+        for (const sock of closing) {
+          if (sock.readyState !== WebSocket.CLOSED) {
+            try { sock.terminate(); } catch { /* already closed */ }
+          }
+        }
+      }, 1500);
+      timer.unref();
+      const servers = [...this.extraServers.splice(0)];
+      if (this.wss) servers.push(this.wss);
+      try {
+        await Promise.all(servers.map(server => new Promise<void>((resolve, reject) =>
+          server.close(err => err ? reject(err) : resolve()))));
+      } finally {
+        clearTimeout(timer);
+        this.sockets.clear();
+        this.wss = null;
+      }
+      return;
     }
     this.sockets.clear();
     for (const s of this.extraServers.splice(0)) {

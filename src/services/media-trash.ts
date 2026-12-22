@@ -1,4 +1,4 @@
-import { getComfyUIBaseUrl } from "../config.js";
+import { getComfyUIBaseUrl, getComfyuiTargetGeneration } from "../config.js";
 import { comfyuiFetch } from "../comfyui/fetch.js";
 import { ComfyUIError, ValidationError } from "../utils/errors.js";
 
@@ -71,7 +71,7 @@ export interface MediaFilter {
 async function missingRoutesError(base: string): Promise<ComfyUIError> {
   let detail = "";
   try {
-    const res = await comfyuiFetch(`${base}${VERSION_ROUTE}`, { signal: AbortSignal.timeout(4_000) });
+    const res = await comfyuiFetch(`${base}${VERSION_ROUTE}`, { signal: AbortSignal.timeout(4_000), redirect: "error" });
     if (res.status === 404) {
       detail = "The comfyui-mcp-panel pack is not installed on this ComfyUI. ";
     } else if (res.ok) {
@@ -79,14 +79,14 @@ async function missingRoutesError(base: string): Promise<ComfyUIError> {
       // from an error message that names the remedy either way.
       const body = (await res.json().catch(() => null)) as { version?: unknown } | null;
       if (body && typeof body.version === "string") {
-        detail = `This ComfyUI runs comfyui-mcp-panel ${body.version}, which predates the Media Manager. `;
+        detail = `This ComfyUI reports comfyui-mcp-panel ${body.version}. `;
       }
     }
   } catch {
     // Could not ask; the generic sentence below still names the remedy.
   }
   return new ComfyUIError(
-    `${detail}Trashing and restoring outputs needs the comfyui-mcp-panel Media Manager routes: ` +
+    `${detail}This operation needs the comfyui-mcp-panel Media Manager routes. Check the ComfyUI URL and ` +
       `update the panel to ${MEDIA_MIN_PANEL_VERSION}+ (ComfyUI-Manager, or git pull in ` +
       `custom_nodes/comfyui-mcp-panel), then restart ComfyUI.`,
     "MEDIA_ROUTES_MISSING",
@@ -120,6 +120,7 @@ function postJson<T>(path: string, payload: unknown, base?: string): Promise<T> 
     path,
     {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     },
@@ -131,6 +132,21 @@ interface ListPage {
   total: number;
   items: MediaItem[];
   total_bytes: number;
+}
+
+/** New panels measure the staging folder directly. Older Media Manager
+ * versions ignore stage_usage and report total_bytes before pagination.
+ * A missing route or non-conforming response is never an empty folder. */
+export async function inputSubfolderBytes(subfolder: string, base: string): Promise<number> {
+  const query = new URLSearchParams({ dir: "input", subfolder, limit: "1", stage_usage: "1" });
+  const page = await call<ListPage & { ok: boolean; dir: string; api: number }>(
+    `${MEDIA_ROUTE}/list?${query}`, { redirect: "error" }, base,
+  );
+  if (page.ok !== true || page.api !== 1 || page.dir !== "input" ||
+      !Number.isSafeInteger(page.total_bytes) || page.total_bytes < 0) {
+    throw new Error("The remote panel did not report a valid input folder size.");
+  }
+  return page.total_bytes;
 }
 
 /** Every item in `dir` matching `filter`, newest first, up to `max`. */
@@ -164,12 +180,29 @@ export async function listMedia(
   return { items, total: Number.isFinite(total) ? total : items.length };
 }
 
-/** `sub/a.png` from a filename and an optional subfolder (a filename that
- *  already carries a relative prefix keeps it, as action:"get" does). */
+function checkRelativePath(path: string): void {
+  if (typeof path !== "string" || !path ||
+      /[\\:\0*?]|\[[^\]]+\]|\{[^}]*,[^}]*\}/.test(path) ||
+      path.split("/").some(p => !p || p !== p.trim() || p === "." || p === ".." || p.endsWith("."))) {
+    throw new ValidationError(
+      'trash_outputs requires exact, non-empty relative paths with forward slashes. ' +
+      "Check for absolute paths, blank components, padding, traversal or globs.",
+    );
+  }
+}
+
+/** Never strip an absolute prefix, trim a name into a different file, or
+ * let a relative prefix override an explicitly selected folder (#2945). */
 export function joinOutputPath(filename: string, subfolder?: string): string {
-  const f = filename.replace(/^\/+/, "");
-  if (!subfolder || f.includes("/")) return f;
-  return `${subfolder.replace(/\/+$/, "")}/${f}`;
+  checkRelativePath(filename);
+  if (subfolder === undefined) return filename;
+  const folder = subfolder.replace(/\/$/, "");
+  if (subfolder !== "") checkRelativePath(folder);
+  if (!filename.includes("/")) return folder ? folder + "/" + filename : filename;
+  if (filename.slice(0, filename.lastIndexOf("/")) !== folder) {
+    throw new ValidationError("trash_outputs received a filename whose parent does not match subfolder.");
+  }
+  return filename;
 }
 
 export interface TrashOptions extends MediaFilter {
@@ -197,10 +230,14 @@ export interface TrashOutcome {
  */
 export async function trashOutputs(opts: TrashOptions, base?: string): Promise<TrashOutcome> {
   const root = opts.root ?? "output";
-  const hasFilter =
-    !!opts.pattern || opts.subfolder !== undefined || !!opts.kind || opts.since !== undefined || opts.until !== undefined;
-  const names = opts.filenames?.filter((f) => typeof f === "string" && f.trim() !== "") ?? [];
-  if (!names.length && !hasFilter) {
+  const names = opts.filenames;
+  const hasFilter = !!opts.pattern?.trim() || !!opts.kind || opts.since !== undefined || opts.until !== undefined;
+  if (names !== undefined && (!names.length || hasFilter)) {
+    throw new ValidationError(
+      "trash_outputs requires a non-empty list of exact filenames, optionally with subfolder. Omit filenames to select by filter.",
+    );
+  }
+  if (names === undefined && !hasFilter && !opts.subfolder) {
     throw new ValidationError(
       'get_image action:"trash_outputs" needs `filenames` or a filter (`pattern`, `subfolder`, `kind`, `since`, `until`) — ' +
         "it never selects a whole folder by default.",
@@ -208,15 +245,23 @@ export async function trashOutputs(opts: TrashOptions, base?: string): Promise<T
   }
   let items: Array<{ root: string; path: string }>;
   let truncated = 0;
-  if (names.length) {
+  if (names !== undefined) {
     if (names.length > MEDIA_MAX_BATCH) {
       throw new ValidationError(
         `get_image action:"trash_outputs" takes at most ${MEDIA_MAX_BATCH} files per call (got ${names.length}); split the list.`,
       );
     }
-    items = names.map((f) => ({ root, path: joinOutputPath(f.trim(), opts.subfolder) }));
+    items = names.map(f => ({ root, path: joinOutputPath(f, opts.subfolder) }));
   } else {
+    if (opts.subfolder) checkRelativePath(opts.subfolder);
+    if (opts.pattern !== undefined && !opts.pattern.trim()) {
+      throw new ValidationError("trash_outputs cannot select files with a blank pattern.");
+    }
+    const generation = getComfyuiTargetGeneration();
     const listed = await listMedia(root, opts, MEDIA_MAX_BATCH, base);
+    if (base === undefined && generation !== getComfyuiTargetGeneration()) {
+      throw new ValidationError("The ComfyUI target changed while listing outputs. Nothing was moved. Review the new target first.");
+    }
     // A filter over output/ lists temp/ videos too; trash only the asked-for root.
     items = listed.items.filter((i) => i.root === root).map((i) => ({ root: i.root, path: i.path }));
     truncated = Math.max(0, listed.total - listed.items.length);
@@ -225,12 +270,24 @@ export async function trashOutputs(opts: TrashOptions, base?: string): Promise<T
     return { dry_run: opts.confirm !== true, selected: [], missing: [], refused: [], total_bytes: 0 };
   }
   const dryRun = opts.confirm !== true;
-  const res = await postJson<{ results: MediaFileResult[]; assets?: unknown }>(
+  const res = await postJson<{ dry_run: boolean; results: MediaFileResult[]; assets?: unknown }>(
     `${MEDIA_ROUTE}/trash`,
     { items, dry_run: dryRun },
     base,
   );
   const results = Array.isArray(res.results) ? res.results : [];
+  // A truncated or unrelated receipt cannot prove that zero files moved.
+  if (res.dry_run !== dryRun || results.length !== items.length || results.some((r, i) =>
+    r?.root !== root || r.path !== items[i].path ||
+    !(r.status === "missing" || r.status === "refused" ||
+      (dryRun ? r.status === "would_move" :
+        r.status === "moved" && !!r.stamp && r.trash_id === `${root}:${r.stamp}/${r.path}`))
+  )) {
+    throw new ComfyUIError(
+      'The panel did not confirm every requested output. Check get_image action:"list_trash" and the original paths before retrying.',
+      "MEDIA_RECEIPT_MISMATCH",
+    );
+  }
   const selected = results.filter((r) => r.status === (dryRun ? "would_move" : "moved"));
   return {
     dry_run: dryRun,

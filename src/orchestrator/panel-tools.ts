@@ -32,11 +32,15 @@ import {
   toolActionPolicyError,
   toolAllowed,
 } from "../tools/tool-surface-filter.js";
+import { ToolCatalog } from "../tools/catalog.js";
+import { registerCompactTools } from "../tools/compact.js";
 import { logger as toolPolicyLogger } from "../utils/logger.js";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import type { Stats } from "node:fs";
+import type { RemoteStageItem } from "../services/remote-media-stage.js";
 import {
   forwardedByReferenceNote,
+  isStagedInputRef,
   mediaKindFromMime,
   oversizedInlineRefusal,
   remoteViewRefInlineFailedNote,
@@ -490,7 +494,7 @@ import {
   resetClient,
   resetObjectInfoCache,
 } from "../comfyui/client.js";
-import { convertUiToApi, collectNodeTypes } from "../services/workflow-converter.js";
+import { convertUiToApi, collectNodeTypes, isApiFormat } from "../services/workflow-converter.js";
 import type { ObjectInfo } from "../comfyui/types.js";
 import {
   outputNodeObjectInfoForPanel,
@@ -1150,6 +1154,20 @@ export function rebootConfirmed(res: ToolResult): boolean {
     return parsed?.rebooting === true;
   } catch {
     return false;
+  }
+}
+
+// Only carry the known Manager route and verb from the responding panel.
+// An arbitrary URL, a Desktop launch, or a lost reply is not this evidence.
+function managerRebootAttempt(res: ToolResult): { endpoint: string; method: string } | undefined {
+  try {
+    const text = res.content.find(c => c.type === "text")?.text;
+    if (typeof text !== "string") return;
+    const { endpoint, method } = JSON.parse(text);
+    if (endpoint === "/v2/manager/reboot" && method === "POST") return { endpoint, method };
+    if (endpoint === "/manager/reboot" && (method === "POST" || method === "GET")) return { endpoint, method };
+  } catch {
+    // Keep the full observation budget when there is no known Manager route.
   }
 }
 
@@ -2397,6 +2415,8 @@ function reconnectWaitTiming(): ReconnectWaitTiming {
 }
 
 interface PanelReadyResult {
+  /** Original readiness deadline when a healthy listener ends observation early. */
+  resumeDeadline?: number;
   ready: boolean;
   waited_ms: number;
   attempts: number;
@@ -3172,10 +3192,12 @@ async function panelObjectInfo(
     // The panel fetches a full /object_info here — megabytes on a large install — so it
     // needs the bounded refresh budget, not the default ack. A false timeout would read as
     // "the panel cannot serve definitions" for a panel that served them.
-    reply = await ctx.bridge.send(
-      { cmd: "graph_get_object_info" },
-      { tabId: ctx.tabId, timeoutMs: OBJECT_INFO_REFRESH_ACK_TIMEOUT_MS },
-    );
+    reply = ctx.observerRead
+      ? await ctx.observerRead({ cmd: "graph_get_object_info" }, OBJECT_INFO_REFRESH_ACK_TIMEOUT_MS)
+      : await ctx.bridge.send(
+          { cmd: "graph_get_object_info" },
+          { tabId: ctx.tabId, timeoutMs: OBJECT_INFO_REFRESH_ACK_TIMEOUT_MS },
+        );
   } catch (err) {
     const raw = err instanceof Error ? err.message : String(err);
     return {
@@ -3783,6 +3805,7 @@ function clearSessionRestartDispatchIfSame(ctx: PanelToolCtx, token: string): vo
  * can never contribute to the down→up cycle) — coordinator design.
  */
 interface DispatchObservationGate {
+  managerAckAt?: number;
   /** Flipped true SYNCHRONOUSLY the instant AFTER the reboot command is written to the
    *  socket (ctx.bridge.send()'s executor writes synchronously). The observer neither
    *  probes nor counts before this, so no sample taken before the command was dispatched
@@ -3871,6 +3894,8 @@ async function observeRecovery(
   let lastStatus: ProbeStatus | undefined = prior?.lastStatus;
   let previousStatus: ProbeStatus | undefined = prior?.previousStatus;
   let attempts = prior?.attempts ?? 0;
+  let healthySince: number | undefined;
+  let healthySamples = 0;
   for (;;) {
     if (gate?.cancelled) break;
     if (currentDeadline() - Date.now() <= 0) break;
@@ -3903,6 +3928,24 @@ async function observeRecovery(
     if (gate == null || sampleAt >= gate.dispatchedAt) {
       previousStatus = lastStatus;
       lastStatus = status;
+      // #2283. A slow boot and a Manager command that never took the
+      // listener down need different waits. Start only after the reply.
+      // A single outage permanently restores the full cold-start budget.
+      if (!sawDown && gate?.managerAckAt != null && sampleAt >= gate.managerAckAt) {
+        if (status === "healthy") {
+          healthySince ??= sampleAt;
+          healthySamples++;
+          if (healthySamples >= 3 && sampleAt - healthySince >= 15_000) {
+            return {
+              ready: false, sawDown: false, resumeDeadline: currentDeadline(),
+              waited_ms: Date.now() - start, attempts, previousStatus, lastStatus,
+            };
+          }
+        } else {
+          healthySince = undefined;
+          healthySamples = 0;
+        }
+      }
       if (status === "down") {
         sawDown = true;
       } else if (status === "healthy" && sawDown) {
@@ -3939,6 +3982,34 @@ function startPostRestartTabWait(
   return Promise.resolve(true);
 }
 
+interface TabRecoveryArgs {
+  recovery: PanelReadyResult;
+  timing: PanelRebootTiming;
+  healthBase: string;
+  overallDeadline: number;
+  ctx: PanelToolCtx;
+  preRestartPanelIdentity: { generation: number; tabSessionId: string } | undefined;
+}
+
+async function awaitTabWhileContinuingRecovery(args: TabRecoveryArgs) {
+  const deadline = args.recovery.resumeDeadline;
+  if (deadline === undefined) return observeWhileWaitingForTab(args);
+  // A healthy listener may have no new browser registration to wait for.
+  // Still allow time for an already returning tab to prove it is stable.
+  const early = await observeWhileWaitingForTab({
+    ...args,
+    overallDeadline: Math.min(args.overallDeadline, Date.now() + POST_RESTART_RECONNECT_STABLE_MS + 1500),
+  });
+  if (!early.recovery.sawDown) return early;
+  // The outage began during the short tab check. Restore the original
+  // cold-start deadline and the full reconnect wait for this same dispatch.
+  const recovery = early.recovery.ready ? early.recovery : await observeRecovery(args.timing, deadline, {
+    healthBase: args.healthBase,
+    continueFrom: early.recovery,
+  });
+  return observeWhileWaitingForTab({ ...args, recovery });
+}
+
 /**
  * #1996 r2 — keep watching /system_stats during the post-restart tab wait.
  *
@@ -3954,14 +4025,9 @@ function startPostRestartTabWait(
  * A later healthy sample still requires the earlier down (carried via
  * `continueFrom`). A tab coming back still does not certify the boot.
  */
-async function awaitTabWhileContinuingRecovery(args: {
-  recovery: PanelReadyResult;
-  timing: PanelRebootTiming;
-  healthBase: string;
-  overallDeadline: number;
-  ctx: PanelToolCtx;
-  preRestartPanelIdentity: { generation: number; tabSessionId: string } | undefined;
-}): Promise<{ recovery: PanelReadyResult; tabBack: boolean }> {
+async function observeWhileWaitingForTab(
+  args: TabRecoveryArgs,
+): Promise<{ recovery: PanelReadyResult; tabBack: boolean }> {
   const tabWait = startPostRestartTabWait(
     args.ctx,
     args.preRestartPanelIdentity,
@@ -5177,7 +5243,9 @@ async function confirmSetWidgetAfterWrite(
     return withPostWriteReadback(written, payload, {
       status: "matched",
       ...(linkDriven ? { driven_by_link: observed.drivenByLink } : {}),
-      note: POST_WRITE_READBACK_MATCHED + (linkDriven ? POST_WRITE_LINK_DRIVEN : ""),
+      note: (record.serialization
+        ? "The live widget held the edited value. Check set.serialization separately for the workflow and prompt."
+        : POST_WRITE_READBACK_MATCHED) + (linkDriven ? POST_WRITE_LINK_DRIVEN : ""),
     });
   }
   if (widgetValuePossiblyClipped(writtenValue, observed.value)) {
@@ -5195,6 +5263,7 @@ async function confirmSetWidgetAfterWrite(
             acknowledged: true,
             value_observed_after_write: false,
             mutation_id: mutationId ?? null,
+            ...(record.serialization ? { serialization: record.serialization } : {}),
             requested: {
               node_id: record.node_id,
               widget,
@@ -7366,6 +7435,29 @@ function summarizeSetWidgetEchoValue(v: unknown, full: boolean): unknown {
   };
 }
 
+// An old panel can accept the edit and ignore an unknown flag. The existing
+// live graph read cannot tell what extension serializers will emit (#2360).
+function withSerializationReceipt(res: ToolResult): ToolResult {
+  if (res.isError) return res;
+  const payload = parseToolResultJson(res);
+  const set = payload?.set;
+  if (!payload || !set || typeof set !== "object" || Array.isArray(set)) return res;
+  const record = set as Record<string, unknown>;
+  const report = record.serialization;
+  if (report && typeof report === "object" && !Array.isArray(report) &&
+      "status" in report && typeof report.status === "string" && report.status) return res;
+  return rewriteToolResultJson(res, {
+    ...payload,
+    set: {
+      ...record,
+      serialization: {
+        status: "unverified",
+        note: "The panel returned no serialization check for this edit. Older panels and specialized writes may omit it. Do not repeat the edit just to verify.",
+      },
+    },
+  });
+}
+
 function summarizeSetWidgetEcho(res: ToolResult, full: boolean): ToolResult {
   if (full || res.isError) return res;
   const payload = parseToolResultJson(res);
@@ -9060,6 +9152,7 @@ type PromotedTargetProbe = {
   /** #2942 — the probe itself failed (no answer), as opposed to an answer whose
    *  scope was unverifiable. Only a failed read is worth one re-read. */
   readFailed?: boolean;
+  incomplete?: boolean;
 };
 
 function matchingQueriedHostNode(
@@ -9095,6 +9188,7 @@ async function readPromotedTargetScope(
   const normalized = normalizeGraphQueryResult(probe);
   return {
     scope: parseVerifiedQueriedNodeScope(payload, nodeId),
+    incomplete: payload?.truncated !== undefined && payload.truncated !== false,
     rootGraphIdentity: parseRootGraphIdentity(payload),
     hostNode: matchingQueriedHostNode(normalized.nodes, nodeId),
   };
@@ -9404,10 +9498,12 @@ function promotedHostAppliedNote(
       plan.inner.widget === "image" &&
       set?.value !== set?.inner_previous
     ) {
-      scope +=
-        " The inner preview and MaskEditor can still open the old image. " +
-        "For masking, load the selected file in a standalone LoadImage, edit it there, " +
-        "then set the saved mask filename on this subgraph instance.";
+      scope += source.mask_editor_scope === "instance" && source.mask_editor_uses_shared_image !== true
+        ? " Enter this instance and open MaskEditor on its LoadImage to edit the selected file. " +
+          "The shared preview keeps its own image."
+        : " The inner preview and MaskEditor can still open the old image. " +
+          "For masking, load the selected file in a standalone LoadImage, edit it there, " +
+          "then set the saved mask filename on this subgraph instance.";
     }
   }
   return (
@@ -9421,6 +9517,8 @@ function promotedHostAppliedNote(
  * inner scope (#2500/#2533 host-first), matching the remapped-inner path. */
 function promotedHostWriteReceipt(res: ToolResult, plan: PromotedWritePlan): ToolResult {
   const payload = parseToolResultJson(res);
+  // A waiting receipt or a no-op cannot attest to a host write.
+  if (payload?.deferred === true || payload?.applied === false) return res;
   const note = promotedHostAppliedNote(plan, payload);
   if (!payload) return appendToolResultText(res, note);
   const shaped = shapeParentAuthoritativePromotedWrite(payload, {
@@ -9699,6 +9797,7 @@ async function preparePromotedWidgetWrite(
   ctx: PanelToolCtx,
   nodeId: unknown,
   widget: string,
+  deferred = false,
 ): Promise<PromotedWritePreflight> {
   // Production PanelToolCtx is always backed by UiBridge, which exposes this
   // per-hello capability getter. A few transport-only forwarding contexts (and
@@ -9777,9 +9876,42 @@ async function preparePromotedWidgetWrite(
     if (drift) return ordinaryBindingRefusal(widget, drift);
     return null;
   };
+  let deferredHost: PromotedTargetProbe | undefined;
   if (staleSubgraphMappingTabs.has(ctx.tabId)) {
-    const refreshError = await refreshSubgraphMapping();
-    if (refreshError) return refreshError;
+    // Panel #1716. A busy refusal marks the mapping stale even for a plain
+    // root field. Asking for the entire outline during the same render can
+    // time out. A fresh, fully witnessed single-node query can prove this
+    // particular deferral without blessing the mapping for other writes.
+    if (deferred && nodeIdentityFenceAdvertised && isUsablePanelConnectionIdentity(identityBefore) &&
+        ctx.tabExpectedNodeTypeFenceCapability?.() === true) {
+      const before = ctx.bridge.workflowUuidFor?.(tabBefore);
+      const probe = await readPromotedTargetScope(ctx, nodeId);
+      const drift = panelBindingDriftReason(ctx, "after the deferred scope probe", hasIdentityApi, identityBefore, tabBefore);
+      if (drift) return ordinaryBindingRefusal(widget, drift);
+      const scope = probe.scope;
+      if (!probe.incomplete && scope?.activeView === "root" &&
+          !scope.scopeOwnerNodeId && scope.graphIdentity && scope.workflowUuid && scope.nodeIdentity) {
+        const active = ctx.bridge.workflowUuidFor?.(ctx.tabId);
+        if (!before?.known || !active?.known ||
+            before.uuid !== scope.workflowUuid || active.uuid !== scope.workflowUuid) {
+          return ordinaryBindingRefusal(widget, "could not confirm the deferred edit's workflow");
+        }
+        if (scope.node === "ordinary") {
+          return ordinaryWritePlanFromScope(widget, scope, tabBefore, identityBefore);
+        }
+        // A host still has to prove the entire route with graph_get_subgraph.
+        // Its live query is a starting point, never a license to write.
+        if (scope.node === "container" && publishesCompleteTerminalWitness &&
+            ctx.tabExpectedScopeGraphIdentityFenceCapability?.() === true &&
+            ctx.tabPromotedParentRailFenceCapability?.() === true) {
+          deferredHost = probe;
+        }
+      }
+    }
+    if (!deferredHost) {
+      const refreshError = await refreshSubgraphMapping();
+      if (refreshError) return refreshError;
+    }
   }
 
   // #2394 — a root-level rgthree Power Lora Loader may have no lora_N widget
@@ -9787,7 +9919,7 @@ async function preparePromotedWidgetWrite(
   // promoted-container classifier to resolve a target that is intentionally
   // absent. An unreadable scope probe is not permission for an outer write;
   // it falls through to the existing conservative graph_get_subgraph path.
-  let targetProbe = await readPromotedTargetScope(
+  let targetProbe = deferredHost ?? await readPromotedTargetScope(
     ctx,
     nodeId,
     PROMOTED_PREFLIGHT_READ_OPTIONS,
@@ -9834,6 +9966,9 @@ async function preparePromotedWidgetWrite(
     undefined,
     PROMOTED_PREFLIGHT_READ_OPTIONS,
   );
+  if (deferredHost && sub.isError) {
+    return promotedSubgraphReadRefusal(widget, sub, "could not prove the deferred host route");
+  }
   if (sub.isError) {
     const firstReadKind = classifyPromotedSubgraphReadError(sub);
     if (firstReadKind === "definitive-ordinary") {
@@ -10202,6 +10337,9 @@ async function preparePromotedWidgetWrite(
     if (!railBackedCombo && !hostProvenString) {
       return promotedWriteRefusal(widget, terminalEvidenceError);
     }
+  }
+  if (deferredHost && !inner) {
+    return promotedWriteRefusal(widget, "no verified route to the deferred host widget");
   }
   if (!inner) {
     if (publishesCompleteTerminalWitness) {
@@ -12122,6 +12260,8 @@ function describeDroppedOutputs(parsed: Record<string, unknown> | null): string 
 function isRetryableRunToNodeStampRace(res: ToolResult, rejection: ToolResult): boolean {
   if (res?.isError) return false; // outcome unknown — never retry
   const parsed = parseToolResultJson(res);
+  // A deferred run can have a newer edit waiting on the same canvas.
+  if (parsed?.retryable === false) return false;
   if (!parsed) return false; // unreadable reply — an unknown, not a clean queue
   if (parsed.queued === true) return false; // observed queue evidence vetoes prose
   if (acceptedPromptIds(parsed).length > 0) return false; // any receipt vetoes retry
@@ -12226,6 +12366,7 @@ const MAX_DYNAMIC_WIDGET_RACE_RETRIES = 1;
 function isRetryableDynamicWidgetRace(res: ToolResult, rejection: ToolResult): boolean {
   if (isReplyTimeoutResult(res) || isMidCommandDisconnectResult(res)) return false;
   const parsed = parseToolResultJson(res);
+  if (parsed?.retryable === false) return false;
   if (parsed) {
     if (parsed.queued === true) return false;
     if (acceptedPromptIds(parsed).length > 0) return false;
@@ -14152,48 +14293,18 @@ function recheckStepsFor(
 }
 
 /**
- * #1478 — NAME THE CAUSE OF A MISMATCH THE LOAD MAY HAVE CREATED.
- *
- * An API-format `graph_load` can re-mint the canvas workflow instance, which leaves this
- * session's fence naming the old one — so the very next `panel_graph_outline` is refused
- * with `workflow instance mismatch`. The reporter hit that twice, deterministically. The
- * refusal then says "NO PANEL COMMAND CLAIMED IT", pointing at "the user switched tabs"
- * when a panel command one call earlier is the actual cause.
- *
- * WHAT THIS DELIBERATELY DOES NOT DO — and four review rounds are the reason:
- *
- *  1. It does NOT auto-repair the fence. The obvious fix runs the same re-derivation the
- *     documented recovery runs, and that adopts WHATEVER IS ACTIVE NOW with no tie to the
- *     load: a user switching canvases in the window would stamp the session to a different
- *     workflow and the next edit would land on the wrong graph. `panel_set_workflow_target`
- *     is sound doing this only because the user explicitly asked to follow what is live.
- *  2. It does NOT claim the fence IS stale. Every categorical version of that sentence was
- *     falsified: a UI-format load with an active workflow passes `__cmcpKeepInstance: true`
- *     and preserves the instance outright; and a second API load into the same
- *     already-active `graph_load.json` workflow reuses that object, so its uuid — which is
- *     object-keyed — does not change either. The reply carries nothing that separates
- *     "re-minted" from "reused", so asserting staleness is a guess dressed as a fact.
- *
- * So it states the CONDITIONAL, which is true on every path: this kind of load can move
- * the instance, here is the symptom, here is the cause, here is the one call that clears
- * it. A reader who is not refused ignores it; a reader who is refused stops hunting a tab
- * switch that never happened.
- *
- * The categorical version needs the panel's help: give `graph_load`'s reply a
- * `workflow_uuid`, as #762/#800 did for `workflow_new` / `workflow_save`, and the load can
- * then compare it against the fence and say exactly what happened — or claim the identity
- * it created outright, which is race-proof and refusal-proof and is why those two work
- * that way.
+ * #1478 — only used when an API load succeeded but supplied no verifiable
+ * workflow identity. Older panels can open another tab. An active-tab read
+ * after dispatch would be racy if the user switched workflows in the meantime.
  */
 function noteStaleFenceAfterLoad(): string {
   return (
     `
 
-NOTE: an API-format load CAN re-mint the canvas workflow instance. If your next ` +
-    `graph command is refused with "workflow instance mismatch", that is why — the cause is ` +
-    `this load, NOT the user switching tabs (the refusal's own text suggests otherwise). ` +
-    `Clear it with panel_set_workflow_target({mode:"current"}), which re-derives the fence ` +
-    `from the live canvas, then retry. If the next command is not refused, nothing needs doing.`
+NOTE: this panel did not confirm the workflow identity. An API import can re-mint the canvas workflow instance ` +
+    `even when the user stays on the same tab. If your next graph command is refused with "workflow instance mismatch", ` +
+    `check panel_list_workflows first. Use panel_set_workflow_target({mode:"current"}) only after confirming that ` +
+    `the intended workflow is active. If the next command succeeds, no action is needed.`
   );
 }
 
@@ -16948,8 +17059,31 @@ function assertUiWorkflow(parsed: unknown, sourceLabel: string): UiWorkflow & Re
   return parsed as UiWorkflow & Record<string, unknown>;
 }
 
+/** Only graph_load has a native API importer. Validate the entire map before
+ * replacing a canvas. The importer treats keys as numbers, so aliases like
+ * "01" and "1" would collapse onto the same node. UI graphs take precedence. */
+function assertCanvasWorkflow(parsed: unknown, sourceLabel: string): Record<string, unknown> {
+  if (isPlainObject(parsed)) {
+    if (Array.isArray(parsed.nodes)) return parsed;
+    const prompt = "prompt" in parsed ? parsed.prompt : parsed;
+    if (
+      !("nodes" in parsed) &&
+      isApiFormat(prompt) &&
+      Object.entries(prompt).every(([id, node]) =>
+        /^(?:0|[1-9]\d*)$/.test(id) && Number.isSafeInteger(Number(id)) &&
+        node.class_type.trim() !== "" && isPlainObject(node.inputs),
+      )
+    ) return parsed;
+  }
+  throw new Error(
+    `${sourceLabel} is not a UI workflow or a complete API prompt. Provide a UI workflow with a nodes array ` +
+      "or a numeric node map with a class_type and inputs object for every node (optionally wrapped in prompt).",
+  );
+}
+
 /**
- * Read + parse a UI workflow JSON by path.
+ * Read + parse a workflow JSON by path. UI-only consumers keep the default
+ * validator, including saved graph checks before writing a workflow.
  *
  * An ABSOLUTE path is read off the orchestrator's own disk, unchanged.
  *
@@ -16984,6 +17118,7 @@ function assertUiWorkflow(parsed: unknown, sourceLabel: string): UiWorkflow & Re
 async function readWorkflowFromPath(
   rawPath: string,
   ctx?: PanelToolCtx,
+  validate: (value: unknown, source: string) => Record<string, unknown> = assertUiWorkflow,
 ): Promise<Record<string, unknown>> {
   const p = (rawPath ?? "").trim();
   if (!p) throw new Error("Provide a non-empty `path` to a workflow .json file.");
@@ -16998,7 +17133,7 @@ async function readWorkflowFromPath(
     } catch (err) {
       throw new Error(`"${resolved}" is not valid JSON: ${(err as Error).message}`);
     }
-    return assertUiWorkflow(parsed, `"${resolved}"`);
+    return validate(parsed, `"${resolved}"`);
   };
 
   // ABSOLUTE path → the orchestrator's own disk, unchanged.
@@ -17238,8 +17373,7 @@ async function readWorkflowFromPath(
   }
 
   if (outcome.kind === "found") {
-    // A found-but-non-UI file must surface its own honest error, not silence.
-    return assertUiWorkflow(
+    return validate(
       outcome.parsed,
       `The workflow "${p}" from the ComfyUI userdata library (read as "${resolvedKey}")`,
     );
@@ -17507,6 +17641,45 @@ interface AbandonedConfirmCard {
 }
 const abandonedConfirmCards = new Map<string, AbandonedConfirmCard>();
 
+const RESTART_HEADER = "Restart ComfyUI";
+const RESTART_QUESTION =
+  "Restart ComfyUI now? It (and this agent) will go down briefly, then reconnect and resume automatically.";
+const FORCE_RESTART_QUESTION =
+  "Restart ComfyUI even if jobs are running or queued? This can interrupt the current render and discard queued work.";
+const restartQuestions = [RESTART_QUESTION, FORCE_RESTART_QUESTION];
+
+function isRestartCard(header: string, question: string): boolean {
+  return header === RESTART_HEADER && restartQuestions.includes(question);
+}
+
+// The Other field sends the literal text, including on the restart question. Only
+// accept a whole answer on that card. A prefix such as "on second thought" or
+// "yes, but wait" must never authorize stopping a running server.
+function confirmApproved(reply: unknown, header: string, question: string): boolean {
+  if (!isRestartCard(header, question)) return isAffirmative(reply);
+  return (
+    typeof reply === "string" &&
+    /^(yes, go ahead|yes|ok|okay|confirm|restart|restart now|restart comfyui|재시작|지금 재시작)$/i.test(
+      reply.normalize("NFC").trim(),
+    )
+  );
+}
+
+// Only the same operation may claim an answer. A change of force retires the
+// old question even if a subsequent call changes back. Return the exact id so
+// the panel can withdraw an unanswered card without disturbing another prompt.
+function priorRestartCard(tabId: string, keepQuestion?: string): string | undefined {
+  let previousId: string | undefined;
+  for (const question of restartQuestions) {
+    const key = confirmRecoveryKey(tabId, RESTART_HEADER, question);
+    const entry = abandonedConfirmCards.get(key);
+    if (!entry) continue;
+    if (question !== keepQuestion) abandonedConfirmCards.delete(key);
+    if (!previousId || question === keepQuestion) previousId = entry.askId;
+  }
+  return previousId;
+}
+
 /** The recovery window — the bridge's buffer TTL, imported so it cannot drift. */
 export function confirmAnswerRecoveryWindowMs(): number {
   return LATE_ASK_TTL_MS;
@@ -17566,7 +17739,7 @@ export function takeRecoveredConfirmAnswer(
   const late = take.call(bridge, entry.askId);
   if (late === undefined) return null;
   return {
-    outcome: isAffirmative(late) ? "yes" : "no",
+    outcome: confirmApproved(late, header, question) ? "yes" : "no",
     ageMs: Math.max(0, now - entry.at),
     askId: entry.askId,
   };
@@ -17676,6 +17849,9 @@ export interface PanelToolCallOptions {
 }
 
 export interface PanelToolCtx {
+  /** Capture and schema helpers normally call the bridge directly. Observers
+   * must keep these reads on the same connection as the rest of the call. */
+  observerRead?: (cmd: Record<string, unknown>, timeoutMs: number) => Promise<unknown>;
   /** Forward a command to the panel and wrap the reply as a tool result. An
    *  optional observer receives the bridge request id after the frame is written,
    *  for commands that can later be proven only by a panel-side receipt. The
@@ -19270,8 +19446,13 @@ export function makePanelToolCtx(
     // Before dispatching, because a second card painted over an answered one is the
     // state the orchestrator's own #952 wording has to apologise for ("the user may
     // see two — tell them which one to answer"). See AbandonedConfirmCard.
+    let supersedesAskId: string | undefined;
+    const confirmTab = journalTabFor(ctx);
     if (opts?.recoverAbandonedAnswer) {
-      const recovered = takeRecoveredConfirmAnswer(bridge, journalTabFor(ctx), header, question);
+      if (isRestartCard(header, question)) {
+        supersedesAskId = priorRestartCard(confirmTab, question);
+      }
+      const recovered = takeRecoveredConfirmAnswer(bridge, confirmTab, header, question);
       if (recovered) {
         toolPolicyLogger.info(
           `[panel-tools] confirm "${header}" answered on an earlier card ` +
@@ -19313,6 +19494,7 @@ export function makePanelToolCtx(
         {
           cmd: "ask_user",
           ask_id: askId,
+          ...(supersedesAskId ? { supersedes_ask_id: supersedesAskId } : {}),
           question,
           header,
           options: [
@@ -19326,16 +19508,16 @@ export function makePanelToolCtx(
       // an approval that misses the original rid still resolves THIS confirm,
       // instead of sitting in the cache for a subsequent call.
       const outcome = await awaitConfirmReply(sendP, bridge, askId);
-      if (outcome.ok) return isAffirmative(outcome.reply) ? "yes" : "no";
+      if (outcome.ok) return confirmApproved(outcome.reply, header, question) ? "yes" : "no";
       if (!isReplyTimeoutError(outcome.err)) return "unreachable";
       const late = await pollLateAskReply(bridge, askId, timing, budgetEnd);
-      if (late !== undefined) return isAffirmative(late) ? "yes" : "no";
+      if (late !== undefined) return confirmApproved(late, header, question) ? "yes" : "no";
       // panel#1554 — the card is STILL on screen and still answerable (the panel
       // retires a card on a replaced connection, never on our timeout), and the
       // bridge will buffer whatever the user clicks. Remember the id so the next
       // attempt at this same confirmation drains it instead of asking again.
       if (opts?.recoverAbandonedAnswer) {
-        rememberAbandonedConfirmCard(journalTabFor(ctx), header, question, askId);
+        rememberAbandonedConfirmCard(confirmTab, header, question, askId);
       }
       return "timeout";
     } catch {
@@ -19606,6 +19788,7 @@ async function sendLiveCanvasGraphCmd(
   cmd: "graph_serialize" | "graph_get_state",
   timeoutMs: number,
 ) {
+  if (ctx.observerRead) return ctx.observerRead({ cmd }, timeoutMs);
   const target = ctx.workflowTarget?.get(ctx.tabId);
   const routed = target ? withWorkflowTarget({ cmd }, target) : { cmd };
   return ctx.bridge.send(routed as { cmd: string }, { tabId: ctx.tabId, timeoutMs });
@@ -19797,9 +19980,8 @@ async function resolveWorkflowInput(
   //   • panel_flatten_workflow(apply:true) reported SUCCESS and loaded a
   //     0-node graph — a false success on a canvas-replacing operation;
   //   • panel_slice_workflow shares the path and had the same latent bug.
-  // panel_load_workflow already refused this correctly via assertUiWorkflow;
-  // routing the other three through the SAME check makes all four agree
-  // instead of one refusing, one crashing and one lying.
+  // Keep these UI-only converters separate from panel_load_workflow, which
+  // can delegate API imports to the frontend.
   //
   // The LIVE-CANVAS path below is deliberately NOT validated here: it is
   // built by graph_serialize/graph_get_state and already carries its own
@@ -22260,27 +22442,27 @@ export function buildPanelToolDefs(): PanelToolDef[] {
       // announced. Nothing is shed while the whole reply fits.
       async (args: A, ctx) => {
         const widgetMaxChars = widgetMaxCharsRequest(args);
-        const panelReply = await callAndRememberViewing(
-          ctx.tabId,
-          {
-            cmd: "graph_query",
-            types: args.types,
-            title: args.title,
-            where: args.where,
-            ids: args.ids,
-            upstream_of: args.upstream_of,
-            downstream_of: args.downstream_of,
-            depth: args.depth,
-            fields: args.fields,
-            group_by: args.group_by,
-            limit: args.limit,
-            max_chars: args.max_chars,
-            ...(widgetMaxChars.value === undefined
-              ? {}
-              : { widget_max_chars: widgetMaxChars.value }),
-          },
-          (cmd, timeoutMs) => ctx.call(cmd, timeoutMs),
-        );
+        const query = {
+          cmd: "graph_query",
+          types: args.types,
+          title: args.title,
+          where: args.where,
+          ids: args.ids,
+          upstream_of: args.upstream_of,
+          downstream_of: args.downstream_of,
+          depth: args.depth,
+          fields: args.fields,
+          group_by: args.group_by,
+          limit: args.limit,
+          max_chars: args.max_chars,
+          ...(widgetMaxChars.value === undefined
+            ? {}
+            : { widget_max_chars: widgetMaxChars.value }),
+        };
+        // Reading the canvas externally must not steer an agent's next edit.
+        const panelReply = ctx.observerRead
+          ? await ctx.call(query)
+          : await callAndRememberViewing(ctx.tabId, query, (cmd, timeoutMs) => ctx.call(cmd, timeoutMs));
         // #2544 — content-only [root-shape-mismatch] after custom-widget / builder
         // edits (same node count, unsaved live canvas). Inspect the live graph
         // read-only. Never open or rebind: that would discard the builder work.
@@ -23151,31 +23333,34 @@ export function buildPanelToolDefs(): PanelToolDef[] {
         pack: z
           .string()
           .optional()
-          .describe("Bundled pack name (from list_packs, e.g. 'krea2-txt2img-manual'). Its UI workflow.json is read server-side and loaded onto the canvas. These are local-GPU/free."),
+          .describe("Bundled pack name (from list_packs, e.g. 'krea2-txt2img-manual'). Its workflow.json is read server-side and loaded onto the canvas. These are local-GPU/free."),
         path: z
           .string()
           .optional()
-          .describe("Path to a workflow .json — an ABSOLUTE path on the ComfyUI machine's disk, or a name from get_workflow (action:\"list\"), which is looked up in the connected ComfyUI's own saved-workflow library (so a custom --user-directory resolves correctly). Read + parsed server-side and loaded onto the canvas (keeps a large JSON out of chat). A name the library does not have is REFUSED rather than guessed at from a local path."),
+          .describe("Path to a UI workflow or ComfyUI API prompt .json — an ABSOLUTE path on the ComfyUI machine's disk, or a name from get_workflow (action:\"list\"), which is looked up in the connected ComfyUI's own saved-workflow library (so a custom --user-directory resolves correctly). Read + parsed server-side and loaded onto the canvas (keeps a large JSON out of chat). A name the library does not have is REFUSED rather than guessed at from a local path."),
         graph: z
           .union([z.string(), z.record(z.string(), z.unknown())])
           .optional()
-          .describe("A UI workflow graph (object or JSON string) to load instead of a pack/path. Must be UI/litegraph format (a `nodes` array), NOT API/prompt format."),
+          .describe("UI workflow (nodes array) or ComfyUI API prompt (numeric node IDs with class_type and inputs, optionally wrapped in prompt). Accepts an object or JSON string. API imports use the frontend importer and rebuild the layout."),
       },
       async (args: A, ctx) => {
         try {
           let data: unknown;
           if (args.pack) {
             // Read the (large) pack graph SERVER-SIDE so it never enters the agent's context.
-            data = readPackWorkflow(args.pack as string);
+            data = assertCanvasWorkflow(readPackWorkflow(args.pack as string), `Pack "${String(args.pack)}" workflow.json`);
           } else if (args.path) {
             // Read an arbitrary workflow JSON server-side — a local disk path, or
             // (for a relative name under a custom --user-directory) the connected
             // ComfyUI's userdata API — keeping the big JSON out of chat (#202).
-            data = await readWorkflowFromPath(args.path as string, ctx);
+            data = await readWorkflowFromPath(args.path as string, ctx, assertCanvasWorkflow);
           } else if (args.graph != null) {
-            data = typeof args.graph === "string" ? JSON.parse(args.graph as string) : args.graph;
+            data = assertCanvasWorkflow(
+              typeof args.graph === "string" ? JSON.parse(args.graph as string) : args.graph,
+              "graph",
+            );
           } else {
-            throw new Error("Provide one of `pack` (a bundled pack name), `path` (a workflow .json on disk), or `graph` (a UI workflow).");
+            throw new Error("Provide one of `pack` (a bundled pack name), `path` (a workflow .json on disk), or `graph` (a UI workflow or API prompt).");
           }
           // Generous timeout — loading a large graph onto the live canvas can take a moment.
           const tabAtDispatch = ctx.tabId;
@@ -23191,15 +23376,18 @@ export function buildPanelToolDefs(): PanelToolDef[] {
               ? fenceBefore.uuid
               : undefined;
           const destPath = savedPathFromTabId(tabAtDispatch);
-          if (destPath) {
+          // Only UI workflows have an extra field. Adding it to a bare API
+          // prompt makes the panel reject the entire numeric map on saved tabs.
+          const uiGraph = uiWorkflowNodeCount(data) !== undefined;
+          if (uiGraph && destPath) {
             const bound = bindLoadedWorkflowIdentity(data, destPath, destUuid);
             if (bound) data = bound;
-          } else if (destUuid) {
+          } else if (uiGraph && destUuid) {
             const bound = bindImportedTmpWorkflowUuid(data, destUuid);
             if (bound) data = bound;
           }
           let graphBefore: unknown;
-          if (uiWorkflowNodeCount(data) !== undefined) {
+          if (uiGraph) {
             try {
               const before = await ctx.call({ cmd: "graph_serialize" }, 8000);
               if (!before.isError) graphBefore = parseToolResultJson(before)?.workflow;
@@ -23227,41 +23415,15 @@ export function buildPanelToolDefs(): PanelToolDef[] {
               dispatchedRid,
             );
           }
-          // Keyed on the reply SAYING the graph was replaced, not merely on the call not
-          // erroring (codex r2). A non-error envelope that reports `loaded:false` did not
-          // replace anything, and telling that caller their fence is stale would be a
-          // fabricated consequence of a load that never happened — the same
-          // unmeasured-claim defect this note exists to remove.
-          // ONLY THE API-FORMAT LOAD MINTS A NEW INSTANCE (codex r3, checked in the panel).
-          // The UI-format path passes `__cmcpKeepInstance: true` whenever a workflow is
-          // active, deliberately PRESERVING the instance so the agent's own follow-up
-          // commands are not rejected — so a note claiming the fence went stale would be
-          // false for the commonest load. The API path (`app.loadApiJson`) passes no such
-          // option and does re-mint, and it is the path the reporter hit: their reply reads
-          // `format:"api"`. That field is present only on this branch, which makes it the
-          // signal rather than an inference.
           const reply = parseToolResultJson(loaded);
           // #2886 — a successful load replaces the canvas. UI-format keeps the
           // instance uuid, so the fence is still valid, but leftover subgraph
           // identity and the subgraph registry still describe the PREVIOUS graph.
           // Mark mapping stale here; do not re-derive from whatever is active now.
           if (reply?.loaded === true) noteCanvasReplacedForPromotedWrites(ctx);
-          const remintedInstance = reply?.loaded === true && reply?.format === "api";
-          if (!remintedInstance) return loaded;
-          // #1478 — ADOPT the instance this load just proved, rather than warning about it.
-          //
-          // The note below is the right answer only while we cannot know the new uuid. Panel
-          // 0.14.39+ publishes `workflow_uuid` on this very reply
-          // (comfyui-mcp-panel#1225), which is the same race-proof shape
-          // `refreshFenceFromOwnReply` already trusts for workflow_save / workflow_save_as /
-          // workflow_new (#1161): read from the command's OWN reply, never re-derived from
-          // whatever is active now — a re-derivation rejected as a P1 here more than once,
-          // because the active workflow can move during the await.
-          //
-          // It validates before adopting (canonical uuid or nothing), so a malformed or
-          // absent field leaves the fence alone and falls through to the warning. That
-          // matters: anyone on a panel below 0.14.39 still has the original bug, and
-          // withdrawing the note for them would make it silent.
+          // #1478 — current panels import in place, older versions may open a
+          // new workflow. Trust only the identity returned by this API import.
+          if (reply?.loaded !== true || reply?.format !== "api") return loaded;
           const refreshed = refreshFenceFromOwnReply(ctx, loaded);
           return refreshed ? loaded : appendNote(loaded, noteStaleFenceAfterLoad());
         } catch (err) {
@@ -23340,11 +23502,17 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           .describe(
             "How to echo the previous/new values back. 'summary' (default) replaces a string longer than 1000 chars with {chars, sha256, preview} — the mutation is applied either way. 'full' returns the verbatim strings.",
           ),
+        verify_serialization: z
+          .boolean()
+          .optional()
+          .describe(
+            "For a direct scalar widget with custom state, request this on the initial edit to compare the workflow and prompt serializers with the live value. Runs extension serialization hooks without saving or queuing. Inspect set.serialization for stale, transformed or omitted values. A missing report is unverified. Never replay a write just to check it.",
+          ),
         defer_until_idle: z
           .boolean()
           .optional()
           .describe(
-            "Explicitly park a safe scalar widget edit until ComfyUI's queue is fully idle. Requires expected_value from the live graph; callback-driven, linked, dynamic, and derived widgets remain refused. The default is false, so ordinary edits keep the queue-busy safety fence.",
+            "Explicitly park a safe scalar widget edit until ComfyUI's queue is fully idle. Requires expected_value from the live graph; callback-driven, linked, dynamic, and derived widgets remain refused. Defaults to false. A waiting receipt means the field has not been written yet. Check panel_list_workflows.deferred_widget_receipts for that receipt before saving or rendering, or verify by reading the field after idle.",
           ),
         expected_value: z
           .union([z.string(), z.number(), z.boolean()])
@@ -23379,6 +23547,10 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           ctx,
           args.node_id,
           args.widget as string,
+          graphCmdRequestsDeferredWidget({
+            cmd: "graph_set_widget", widget: args.widget, value,
+            defer_until_idle: args.defer_until_idle, expected_value: args.expected_value,
+          }),
         );
         if (promotedPreflight && "content" in promotedPreflight) return promotedPreflight;
         const promotedPlan = promotedPreflight && promotedPreflight.kind === "promoted-write"
@@ -23448,13 +23620,16 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           let mutationId: string | undefined;
           let dispatchTab = ctx.tabId;
           let dispatchConnection: SetWidgetReadbackConnection | undefined;
-          const written = rewriteMiniMaxH3DirectorWidgetRefusal(
+          const receipt = rewriteMiniMaxH3DirectorWidgetRefusal(
             await ctx.call(
               {
               cmd: "graph_set_widget",
               node_id: nodeId,
               widget,
               value,
+              ...(args.verify_serialization === true && args.defer_until_idle !== true
+                ? { verify_serialization: true }
+                : {}),
               // The caller supplies the type proven for THIS addressed node.
               // The outer final fence is used for direct/re-mapped writes;
               // promoted recovery re-probes its inner node after entering
@@ -23526,6 +23701,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
             ),
           );
           // Read back the RAW echo, before #1695 summarizes a long value away.
+          const written = args.verify_serialization === true ? withSerializationReceipt(receipt) : receipt;
           const confirmed =
             postWriteReadbackScope && args.defer_until_idle !== true
               ? await confirmSetWidgetAfterWrite(
@@ -24020,6 +24196,12 @@ export function buildPanelToolDefs(): PanelToolDef[] {
         };
 
         if (promotedPlan) {
+          if (args.defer_until_idle === true && !shouldWritePromotedHostFirst(promotedPlan)) {
+            return promotedWriteRefusal(
+              args.widget as string,
+              "a deferred edit must stay on the host without entering a shared subgraph",
+            );
+          }
           if (shouldWritePromotedHostFirst(promotedPlan)) {
             // #2488 — the caller already addressed the host SubgraphNode. Write
             // that host rail first so a link-driven inner widget is not treated
@@ -27111,7 +27293,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
     ),
     def(
       "panel_list_workflows",
-      "List the user's OPEN workflow tabs and which one is active (path, filename, modified, persisted). Use this to know what's open before switching/renaming/closing. Read-only.",
+      "List the user's OPEN workflow tabs and which one is active (path, filename, modified, persisted). Use this before switching, renaming or closing. Also reports recent deferred_widget_receipts on supported panels. Match the exact receipt. Missing or unknown means verify the live field before retrying. Read-only.",
       {},
       async (_args, ctx) => ctx.call({ cmd: "workflow_list" }),
     ),
@@ -28681,14 +28863,14 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
           already_authorized === true
             ? "yes"
             : await ctx.confirm(
-                "Restart ComfyUI now? It (and this agent) will go down briefly, then reconnect and resume automatically.",
-                "Restart ComfyUI",
+                force === true ? FORCE_RESTART_QUESTION : RESTART_QUESTION,
+                RESTART_HEADER,
                 confirmBudget,
                 {
                   recoverAbandonedAnswer: true,
                   onRecoveredAnswer: ({ outcome, ageMs }) =>
                     note(
-                      `[NOTE] NO NEW CONFIRMATION CARD WAS SHOWN for this call. The user picked ` +
+                      `[NOTE] NO NEW CONFIRMATION CARD WAS SHOWN for this call. The answer counted as ` +
                         `"${outcome === "yes" ? "Yes, go ahead" : "No, cancel"}" on the restart card from ` +
                         `an EARLIER attempt — the one this tool put up about ${Math.round(ageMs / 1000)}s ` +
                         `ago (WHEN they clicked is not known here, only that it was after that). Their ` +
@@ -28701,6 +28883,7 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
                 },
               );
         if (already_authorized === true) {
+          priorRestartCard(journalTabFor(ctx));
           note(
             "[NOTE] No confirmation card was shown: the caller supplied already_authorized:true based on prior explicit user authorization. This skipped only the card; the restart target, relaunch safety check, and busy guard still ran, and force was not implied.",
           );
@@ -28735,9 +28918,9 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
               // it and I'll re-ask") described a card that was dead and a decision that
               // had to be made again, which is what sent the reporter off to find the
               // headless tool for a restart they had already authorised.
-              "That card is still live: if the user answers it now and then asks again, " +
-              "this tool takes that answer instead of showing a second card — so just call " +
-              `panel_restart_comfyui again when they say to. ${fallback}`,
+              "That card is still live. A prompt retry with the same force setting can use " +
+              "a late answer on that card. Changing force requires a new decision. " +
+              `Call panel_restart_comfyui again when the user asks you to. ${fallback}`,
           );
         }
         // #1671 — set when the confirmation card was UNREACHABLE and ComfyUI is
@@ -29835,6 +30018,8 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
         //  - REFUSAL: a busy-guard / Manager-forbidden / no-endpoint refusal — the server
         //    is still up and was NOT restarted; return it verbatim and touch nothing.
         const fired = rebootConfirmed(res);
+        const attempt = fired ? managerRebootAttempt(res) : undefined;
+        if (attempt && healthBase != null) gate.managerAckAt = Date.now();
         // A pre-write send failure (typed dispatchOutcome === false) is categorically NOT an
         // accepted drop — never enter the probing path for a command that never left. The
         // text check (rebootDropped) is a defense-in-depth fallback for older bridges that
@@ -30005,6 +30190,7 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
             // answering RIGHT NOW" phrasing that this wording no longer needs.)
             return ok({
               rebooting: true,
+              ...attempt,
               ready: false,
               confirmed_cycle: false,
               dispatched: true,
@@ -30026,6 +30212,7 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
           // to a confirmed cycle.
           return ok({
             rebooting: true,
+            ...attempt,
             ready: false,
             confirmed_cycle: false,
             dispatched: true,
@@ -30108,6 +30295,7 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
           });
           return ok({
             rebooting: true,
+            ...attempt,
             ready: false,
             graph_tools_ready: false,
             server_ready: false,
@@ -30193,6 +30381,7 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
         }
         return ok({
           rebooting: true,
+          ...attempt,
           ready: graphToolsReady, // graph tools require a bound AND workflow-stamp-capable tab
           graph_tools_ready: graphToolsReady,
           server_ready: true, // ComfyUI itself cycled and is healthy
@@ -30251,7 +30440,7 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
     ),
     def(
       "panel_show_media",
-      "Display one or more images, videos or AUDIO files directly in the panel chat. Use this whenever the user asks to SEE, SHOW, PLAY or HEAR a file — a disk path you composited/downloaded/generated (absolute path on the orchestrator host) OR a ComfyUI output ref ({ filename, subfolder?, type? }). Items are rendered as media cards in the agent chat area — audio gets a real player (.wav/.mp3/.flac/.ogg/.oga/.opus/.m4a/.aac), so a generated TTS or voice take is played back with this tool, not described; supply optional captions. You are never sent the audio yourself and cannot hear it. Max 8 items per call. A path item OVER the 20 MB inline cap that is not under any directory ComfyUI serves can still be shown by passing stage:true on that item — the orchestrator COPIES it into <output>/_panel_staged (an opt-in, persistent disk write; 512 MB per-file and 2 GB total caps) and displays the copy by reference. Staging needs a LOCAL ComfyUI: it is a filesystem copy into ComfyUI's own output directory, so it cannot run against a remote target (--comfyui-url on another host) and the call reports that instead of staging. NEVER describe an image with emoji or text placeholders — call this tool instead.",
+      "Display one or more images, videos or AUDIO files directly in the panel chat. Use this whenever the user asks to SEE, SHOW, PLAY or HEAR a file — a disk path you composited/downloaded/generated (absolute path on the orchestrator host) OR a ComfyUI output ref ({ filename, subfolder?, type? }). Items are rendered as media cards in the agent chat area — audio gets a real player (.wav/.mp3/.flac/.ogg/.oga/.opus/.m4a/.aac), so a generated TTS or voice take is played back with this tool, not described; supply optional captions. You are never sent the audio yourself and cannot hear it. Max 8 items per call. A path item OVER the 20 MB inline cap that is not under any directory ComfyUI serves can still be shown by passing stage:true on that item — this writes a persistent copy to local output/_panel_staged or UPLOADS the file to the connected remote ComfyUI input/_panel_staged for display by reference. Only stage media the user intends to share with that server. Remote staging requires a browser panel on the configured origin with Media Manager, upload_image permission and room under the server upload limit. Cloud staging is unavailable. Caps are 512 MB per file and 2 GB total. NEVER describe an image with emoji or text placeholders — call this tool instead.",
       {
         items: z
           .array(
@@ -30272,7 +30461,7 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
                       .boolean()
                       .optional()
                       .describe(
-                        "OPT-IN for a file over the 20 MB inline cap that is NOT under any directory ComfyUI serves: the orchestrator COPIES it into <output>/_panel_staged (a real disk write — caps 512 MB per file, 2 GB total staged; the copy persists until someone deletes it) and displays the copy by reference. Ignored for files already servable or small enough to inline.",
+                        "OPT-IN for files over 20 MB. Copies into local output/_panel_staged or UPLOADS to remote input/_panel_staged on the connected ComfyUI. Only send authorized media. The copy persists until deleted. Caps are 512 MB per file and 2 GB total. Ignored for files already servable or small enough to inline.",
                       ),
                   }),
                   // ComfyUI /view ref
@@ -30419,6 +30608,20 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
           ".aac": "audio/aac",
         };
         const MAX_BYTES = 20 * 1024 * 1024; // 20 MB
+        const remoteUploads: RemoteStageItem[] = [];
+        const remote = isRemoteMode() && !isCloudMode() &&
+          items.some(({ source }) => "path" in source ? source.stage : isStagedInputRef(source))
+          ? { base: getComfyUIBaseUrl(), dest: resolveClientKind(ctx), generation: getComfyuiTargetGeneration() }
+          : null;
+        const stillBound = () => {
+          if (!remote || remote.dest.kind !== "interactive" || !isRemoteMode() || isCloudMode() ||
+              getComfyuiTargetGeneration() !== remote.generation || getComfyUIBaseUrl() !== remote.base) return false;
+          const dest = resolveClientKind(ctx);
+          if (dest.kind !== "interactive" || dest.tabId !== remote.dest.tabId) return false;
+          const origin = ctx.bridge?.tabServerOrigin?.(dest.tabId);
+          return !!origin && sameHttpBase(origin, new URL(remote.base).origin);
+        };
+        let reusedUpload = false;
 
         // Capability refusal must be a preflight, before the loop can perform
         // the opt-in stage:true filesystem write. A mixed batch such as a
@@ -30548,6 +30751,13 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
               // are disclosed in the reply, and any staging failure falls
               // through to the ordinary refusal with the reason attached.
               if (src.stage === true) {
+                if (remote) {
+                  // Never resolve a remote server's roots locally. Reserve
+                  // the slot, validating the entire batch before any upload.
+                  remoteUploads.push({ index: resolved.length, path: p, stat, kind, mime });
+                  resolved.push({ kind, filename: p, caption: item.caption });
+                  continue;
+                }
                 const staged = await stageFileIntoServedDir(p);
                 if (staged.status === "staged") {
                   resolved.push({
@@ -30631,6 +30841,22 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
             // path), never a same-named file on the orchestrator disk. A remote
             // interactive tab that cannot be inlined is refused rather than
             // handed a viewRef the panel will drop (painted:0).
+            // Recover a previous staging receipt without another upload or
+            // a large base64 read. Never use an arbitrary remote reference.
+            if (remote && isStagedInputRef(src) && stillBound()) {
+              const qs = new URLSearchParams({ filename: src.filename, type: "input", subfolder: src.subfolder! });
+              try {
+                const view = await comfyuiFetch(`${remote.base}/view?${qs}`, { method: "HEAD", redirect: "error" });
+                if (!view.ok || !mediaKindFromMime(view.headers.get("content-type") ?? "")) {
+                  return fail("ComfyUI could not confirm that staged input. Check its filename and server.");
+                }
+              } catch (err) {
+                return fail(err);
+              }
+              reusedUpload = true;
+              resolved.push({ kind: "viewRef", viewRef: src, filename: src.filename, caption: item.caption });
+              continue;
+            }
             let inlined = false;
             const dest = resolveClientKind(ctx);
             const remoteTarget = isRemoteMode() || isCloudMode();
@@ -30737,13 +30963,37 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
           return fail(formatShowMediaKindUnsupported(blocked));
         }
 
+        let uploadNote = "";
+        if (reusedUpload && !stillBound()) return fail("The panel or server changed while checking staged inputs.");
+        if (remote && remoteUploads.length > 0) {
+          const { stageRemoteMedia } = await import("../services/remote-media-stage.js");
+          const staged = await stageRemoteMedia(remoteUploads, remote.base, stillBound);
+          if (staged.error || staged.uploaded.length !== remoteUploads.length) {
+            return appendReplyNote(
+              fail("Staging WAS requested (stage:true) for a REMOTE ComfyUI. " + (staged.error || "Incomplete upload.")),
+              staged.note,
+            );
+          }
+          for (const { index, ref } of staged.uploaded) {
+            resolved[index] = { kind: "viewRef", viewRef: ref, filename: ref.filename, caption: resolved[index].caption };
+          }
+          uploadNote = staged.note;
+          if (!stillBound()) return appendReplyNote(fail("The panel changed after staging."), uploadNote);
+        }
         // #2010 — the reply below is the CLIENT's, and one of the two clients
         // that answer show_media says `{shown:true}` without reading the items.
         // Correct the claim against what the reply actually accounted for BEFORE
         // any of the notes below are appended, so they annotate the honest
         // document rather than the client's word for it.
+        let panelResult: ToolResult;
+        try {
+          panelResult = await ctx.call({ cmd: "show_media", items: resolved }, 60000);
+        } catch (err) {
+          if (!uploadNote) throw err;
+          return appendReplyNote(fail(err), uploadNote);
+        }
         const res = annotateShowMediaAck(
-          await ctx.call({ cmd: "show_media", items: resolved }, 60000),
+          panelResult,
           resolved.map((r) => ({
             filename: typeof r.filename === "string" ? r.filename : "(unnamed)",
             // As SENT, never re-derived: "image"/"video" for inlined bytes,
@@ -30756,6 +31006,7 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
             inline: typeof r.dataUrl === "string",
           })) satisfies DispatchedMediaItem[],
         );
+        if (uploadNote) res.content.push({ type: "text", text: uploadNote });
         // Why an item the caller passed as a PATH came back described as a
         // reference — the panel cannot say, because it never saw the path or the
         // size. Appended as a separate block so the panel's own reply (which is
@@ -31129,7 +31380,7 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
     ),
     def(
       "panel_ui_render",
-      "Render an INTERACTIVE UI CARD in the panel chat from an A2UI-subset JSON spec — choice buttons, forms (TextField/Select/Checkbox + a submit Button), node-wiring diagrams (comfy:graph), and bar/line charts (comfy:chart). Use a card whenever the user must pick between options, confirm a plan, fill in parameters, or would understand a wiring explanation better as a diagram. The card is non-blocking: this returns { card_id } immediately; when the user clicks a button (or submits a form) their choice arrives as a NORMAL chat message (the button's `reply` text; submit buttons append 'name: value' lines) — so after rendering a card that asks a question, END YOUR TURN and wait. Set surface:'wide' for diagram-heavy cards (the panel widens and restores automatically). Spec shape: { surface?, title?, root: '<id>', components: [ {id, type, ...} ] } with children referenced by id. Types: Text{text}, Heading{text,level?}, Button{label,reply?,submit?,style?:'primary'|'secondary'}, Row/Column/Card{children:[ids]}, Divider, Image{src:/view-URL,caption?}, TextField{label,name,value?,placeholder?}, Select{label,name,options:[{label,value?}],value?}, Checkbox{label,name,checked?}, 'comfy:graph'{nodes:[{id,label,color?}],edges:[{from,to,label?}],direction?:'lr'|'tb'}, 'comfy:chart'{kind:'bar'|'line',series:[{label,values:[num]}],x?:[labels]}. Caps: ≤64 components, ≤" +
+      "Render an INTERACTIVE UI CARD in the panel chat from an A2UI-subset JSON spec — choice buttons, forms (TextField/Select/Checkbox + a submit Button), node-wiring diagrams (comfy:graph), and bar/line charts (comfy:chart). Use a card whenever the user must pick between options, confirm a plan, fill in parameters, or would understand a wiring explanation better as a diagram. The card is non-blocking: this returns { card_id } immediately; when the user clicks a reply button (or submits a form) their choice arrives as a NORMAL chat message (the button's `reply` text; submit buttons append 'name: value' lines) — so after rendering a card that asks a question, END YOUR TURN and wait. Set surface:'wide' for diagram-heavy cards (the panel widens and restores automatically). For graph explanations use Text{text:'Follow [the sampler](node:13) to [the preview](node:29).'} or {id:'go',type:'comfy:navigate',label:'Show 13',action:{kind:'center_on_node',node_id:13,select:true}}. These stay clickable, send NO chat message and do not end the turn. Navigation actions are center_on_node{node_id,select?,scale?}, select_nodes{node_ids} (1 to 30), fit{}, zoom{scale}, enter_subgraph{node_id}. Scale must be above 0.05 and at most 4. Button with action and no reply or submit is also accepted. Spec shape: { surface?, title?, root: '<id>', components: [ {id, type, ...} ] } with children referenced by id. Types: Text{text}, Heading{text,level?}, Button{label,reply?,submit?,style?:'primary'|'secondary'}, Row/Column/Card{children:[ids]}, Divider, Image{src:/view-URL,caption?}, TextField{label,name,value?,placeholder?}, Select{label,name,options:[{label,value?}],value?}, Checkbox{label,name,checked?}, 'comfy:graph'{nodes:[{id,label,color?}],edges:[{from,to,label?}],direction?:'lr'|'tb'}, 'comfy:chart'{kind:'bar'|'line',series:[{label,values:[num]}],x?:[labels]}. Caps: ≤64 components, ≤" +
         A2UI_CAPS.maxImages +
         " Image components, ≤30 graph nodes, ≤8×256 chart points. On a validation error, FIX the spec and retry.",
       {
@@ -31290,7 +31541,8 @@ export function createPanelMcpServer(
  * for the HTTP transport (Codex backend). `ctx` is tab-bound, so this server's
  * tools forward to the bridge for THAT tab — same surface as the Claude path.
  */
-export function registerPanelTools(server: McpServer, ctx: PanelToolCtx): void {
+export function registerPanelTools(server: McpServer, ctx: PanelToolCtx, compact = false): void {
+  const catalog = compact ? new ToolCatalog() : undefined;
   // #873 — the operator's policy applies HERE too. This path registers through
   // `registerTool` on a separate MCP server, so it bypassed the headless filter
   // entirely: with COMFYUI_MCP_TOOL_PRESET=readonly set, `panel_run` still queued
@@ -31303,26 +31555,28 @@ export function registerPanelTools(server: McpServer, ctx: PanelToolCtx): void {
       withheld.push(d.name);
       continue;
     }
-    server.registerTool(
-      d.name,
-      {
-        description: d.description,
-        // #754 — strict() so an unrecognized arg key is a loud validation error,
-        // not silently stripped. The MCP SDK types `inputSchema` as a full zod
-        // schema OR a raw shape (`AnySchema | ZodRawShapeCompat`), so passing the
-        // already-built ZodObject needs no cast here — unlike the Anthropic SDK
-        // call site, which types inputSchema as a bare raw shape only.
-        inputSchema: strictPanelSchema(d.schema),
-      },
-      (async (args: Record<string, unknown>) => {
-        const policyError = toolActionPolicyError(d.name, args, policy);
-        if (policyError) return policyError as never;
-        const res = await d.handler(args ?? {}, ctx);
-        // ToolResult is already the MCP CallToolResult shape (content[] + isError).
-        return res as never;
-      }) as never,
-    );
+    // Both transports use the same policy, strict schema and tab-bound handler.
+    const definition = { description: d.description, inputSchema: strictPanelSchema(d.schema) };
+    const handler = async (args: Record<string, unknown>) => {
+      const policyError = toolActionPolicyError(d.name, args, policy);
+      if (policyError) return policyError;
+      // The SDK may still be running a tool after its HTTP client disconnects.
+      const done = ctx.bridge?.stopAdmission?.begin();
+      try {
+        return await d.handler(args ?? {}, ctx);
+      } finally {
+        done?.();
+      }
+    };
+    if (catalog) {
+      catalog.tools.set(d.name, {
+        ...definition, name: d.name, category: "panel", schema: d.schema, handler,
+      });
+    } else {
+      server.registerTool(d.name, definition, handler as never);
+    }
   }
+  if (catalog?.tools.size) registerCompactTools(server, catalog);
   if (withheld.length || policy.actionAllow.length) {
     // Logged for the OPERATOR, never surfaced to the model — the point is that it does
     // not learn these exist. Silence here is how a policy that withholds the whole panel

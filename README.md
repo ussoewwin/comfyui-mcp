@@ -29,7 +29,7 @@ Works on macOS, Linux, and Windows. Auto-detects your ComfyUI installation and p
 
 **Stuck or have a question? [Join the Discord](https://discord.gg/cW9arBhzCu)** for help, model tips, and release announcements.
 
-**38 MCP tools** | **42 AI skills** (Flux · WAN · LTX 2.3 video · MiniMax H3 · Qwen · Z-Image · Ideogram 4 · ERNIE · ANIMA · model registry · Civitai · node authoring · launch/perf flags) | **56 installer packs** | **11 slash commands** | **4 autonomous agents** | **3 hooks**
+**38 MCP tools** | **42 AI skills** (Flux · WAN · LTX 2.3 video · MiniMax H3 · Qwen · Z-Image · Ideogram 4 · ERNIE · ANIMA · model registry · Civitai · node authoring · launch/perf flags) | **56 installer packs** | **12 slash commands** | **4 autonomous agents** | **3 hooks**
 
 The plugin ships skills that grow with every release: model-specific generation guides with curated download URLs, workflow recipes, troubleshooting, and custom-node authoring. With them, Claude knows the right sampler, CFG, resolution, and model files for each architecture without trial and error.
 
@@ -119,10 +119,22 @@ This package also ships as a Claude Code plugin that adds slash commands, skills
 /plugin install comfy
 ```
 
+If an installed copy is missing a new command, update it from a terminal.
+
+```bash
+claude plugin marketplace update comfyui-mcp
+claude plugin update comfy@comfyui-mcp
+```
+
+Run `/reload-plugins` in the open Claude Code session to load the updated server and hooks.
+
 ### Slash commands
+
+If the skills appear but Claude cannot use the tools, run `/comfy:status` in the same chat. It checks the plugin server and the ComfyUI connection separately.
 
 | Command | Description |
 |---------|-------------|
+| `/comfy:status` | Check the current chat's ComfyUI tools and diagnose a failed plugin launch |
 | `/comfy:gen <prompt>` | Generate an image from a text description — auto-selects checkpoint, builds workflow, returns image |
 | `/comfy:viz <workflow>` | Visualize a workflow as a Mermaid diagram with nodes grouped by category |
 | `/comfy:node-skill <pack>` | Generate a Claude skill for a custom node pack from Registry ID or GitHub URL |
@@ -184,6 +196,14 @@ on demand by the panel's **Connect** button:
 npx -y comfyui-mcp@latest connect
 ```
 
+External coding agents can use the [panel observer endpoint](docs/panel-observer.mdx)
+to inspect the live canvas with seven tools. The default URL is
+`http://127.0.0.1:9198/panel-agent-v1/orchestrator`.
+
+If your app starts the orchestrator, use [`--control-stdio`](docs/orchestrator-stop.mdx)
+to stop it when idle. Your app receives a reason if work is still pending.
+ComfyUI keeps running.
+
 ### Drive a REMOTE ComfyUI from your own machine (`connect`)
 
 When ComfyUI runs somewhere with no Node or agent (a RunPod pod, a cloud box) you
@@ -221,7 +241,8 @@ than asking the ComfyUI host to spawn an orchestrator it cannot run.
 - `CodexBackend` wraps OpenAI Codex over the `codex app-server` JSON-RPC
   protocol (`@openai/codex`), on the ChatGPT subscription (`codex login`, no key).
 
-Further adapters follow the same port: Gemini CLI (ACP), Antigravity
+The same port also supports [DeepSeek Harness (DSH) over ACP](NATIVE-DSH.md),
+Gemini CLI (ACP), Antigravity
 (`agy`, the Google AI Pro/Ultra subscription path; install from
 [antigravity.google](https://antigravity.google) and run `agy` once to sign
 in), Grok, Kimi, GLM, Ollama/LM Studio/llama.cpp (local), OpenRouter, and

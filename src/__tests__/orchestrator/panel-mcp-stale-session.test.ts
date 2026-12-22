@@ -28,7 +28,11 @@
 //
 // These tests drive the REAL server over a real socket. A fake would only prove
 // the shape I already believe.
+import { Agent, request } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 import { startPanelMcpHttpServer, type PanelMcpHttpServer } from "../../orchestrator/panel-mcp-http.js";
 import type { UiBridge } from "../../services/ui-bridge.js";
@@ -135,6 +139,29 @@ async function start(): Promise<PanelMcpHttpServer> {
   server = await startPanelMcpHttpServer(bridge, 0);
   return server;
 }
+
+it("keeps compact discovery on the intended conversation across concurrent HTTP clients", async () => {
+  const dsh = "orchestrator::dsh";
+  server = await startPanelMcpHttpServer(
+    bridge, 0, "127.0.0.1", undefined, undefined, undefined, undefined,
+    (key) => key === dsh,
+  );
+  const compact = new Client({ name: "dsh-test", version: "1" });
+  const direct = new Client({ name: "direct-test", version: "1" });
+  try {
+    await Promise.all([
+      compact.connect(new StreamableHTTPClientTransport(new URL(server.urlFor(dsh)))),
+      direct.connect(new StreamableHTTPClientTransport(new URL(server.urlFor("orchestrator::codex")))),
+    ]);
+    const [a, b] = await Promise.all([compact.listTools(), direct.listTools()]);
+    expect(a.tools.map((tool) => tool.name).sort()).toEqual(["call_tool", "describe_tool", "list_tools"]);
+    expect(b.tools.map((tool) => tool.name)).toContain("panel_run");
+    const list = await compact.callTool({ name: "list_tools", arguments: {} });
+    expect(JSON.stringify(list.content)).toContain("panel_run");
+  } finally {
+    await Promise.all([compact.close(), direct.close()]);
+  }
+});
 
 interface Probe {
   status: number;
@@ -249,6 +276,60 @@ describe("a stale panel MCP session is reported as a SESSION problem (#1524)", (
     });
     expect(r.status, "a live session must not be told it is gone").not.toBe(404);
   });
+});
+
+describe("loopback panel MCP connection lifetime (#2378)", () => {
+  it("keeps the same socket across a tool gap and dispatches each edit exactly once", async () => {
+    const seen: string[] = [];
+    server = await startPanelMcpHttpServer({
+      ...bridge,
+      send: async (cmd: { class_type: string }) => {
+        seen.push(cmd.class_type);
+        return { added: { id: seen.length } };
+      },
+    } as unknown as UiBridge, 0);
+    const sid = await openRawMcpSession(server, "test-2378");
+    const url = server.urlFor(TAB);
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const add = (id: number, classType: string) => new Promise<boolean>((resolve, reject) => {
+      const req = request(url, {
+        method: "POST",
+        agent,
+        headers: { ...RAW_MCP_HEADERS, "mcp-session-id": sid },
+      }, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { body += chunk; });
+        res.on("error", reject);
+        res.on("end", () => {
+          try {
+            expect(res.statusCode).toBe(200);
+            expect(parseRawMcpPayload(body).result?.isError).not.toBe(true);
+            resolve(req.reusedSocket);
+          } catch (error) {
+            reject(error);
+          }
+        });
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify({
+        jsonrpc: "2.0", id, method: "tools/call",
+        params: { name: "panel_add_node", arguments: { class_type: classType } },
+      }));
+    });
+    try {
+      const names = ["CheckpointLoaderSimple", "ImageScaleToTotalPixels", "VAEEncode"];
+      expect(await add(2, names[0])).toBe(false);
+      // Cross Node's default idle timeout including the extra second on newer Node.
+      // A fresh socket would hide a race with the client's next write.
+      await delay(6600);
+      expect(await add(3, names[1])).toBe(true);
+      expect(await add(4, names[2])).toBe(true);
+      expect(seen).toEqual(names);
+    } finally {
+      agent.destroy();
+    }
+  }, 20_000);
 });
 
 describe("idempotent panel reads retry a transient orchestrator send error (#2233)", () => {

@@ -78,6 +78,8 @@ import { clearPanelDiskObservation } from "../services/panel-workspace.js";
 import { panelRecoveryContext } from "../services/panel-recovery.js";
 import { isPanelAutoInstallDisabled } from "../services/panel-installer.js";
 import { releaseOwnedPanelLock } from "../services/panel-pin-guard.js";
+import { StopAdmission, serveStopControl } from "./stop-control.js";
+import { observeWindowsChildren } from "./stop-windows.js";
 import { SelfRestarter, canSelfRestart } from "../services/self-restart.js";
 import { tickPanelAutoUpdate } from "../services/panel-auto-update.js";
 import { pairUrlDurability } from "./pair-durability.js";
@@ -107,7 +109,7 @@ import {
   makeScopeTargetResolver,
 } from "./turn-origins.js";
 import { listSessions, loadTranscript } from "./history.js";
-import { uploadImageHttp, resetClient } from "../comfyui/client.js";
+import { getQueueVerified, uploadImageHttp, resetClient } from "../comfyui/client.js";
 import { answerCivitaiFileFrame, civitaiFileAck } from "../services/civitai-version-file.js";
 import {
   setConnectedPanelFallbackOrigins,
@@ -139,7 +141,7 @@ import {
   boundedDownloadError,
   completionDisagreesWithRecord,
 } from "./download-done-guard.js";
-import { reconcileDownloadDoneBatch } from "./download-done-loop.js";
+import { downloadsIdleForRestart, reconcileDownloadDoneBatch } from "./download-done-loop.js";
 import { assembleVocabularyHash, describeVocabularySkew } from "../tools/vocabulary.js";
 import { buildPanelToolDefs } from "./panel-tools.js";
 
@@ -268,6 +270,7 @@ import { resolveOpenAiKeyCredentials } from "../services/code-provider-auth.js";
 import { CopilotBackend, COPILOT_DEFAULT_MODEL } from "./copilot-backend.js";
 import { SYSTEM as MODEL_CARD_SYSTEM } from "./ai-proposer.js";
 import { resolvePrompt, registerPrompt, onPromptsChanged } from "../services/prompt-overrides.js";
+import { DSH_PROMPT_ID, DSH_PANEL_PERSONA, buildDshSystemAppend, assertDshAppendBudget } from "./dsh-prompt.js";
 import {
   allBackendReadiness,
   discoverBackendAvailability,
@@ -281,7 +284,7 @@ import { handleOAuthBegin, handleOAuthStatus, handleOAuthSignout } from "./oauth
 // prompts, ack `message` fields, log lines — is read by a machine and stays English.
 import { trFor } from "../i18n/index.js";
 import { buildStartFailureNotice, startFailureSay } from "./start-failure-notice.js";
-import { readyBannerText, bannerCorrection, greetingLabel } from "./ready-banner.js";
+import { readyBannerText, ReadyBanners } from "./ready-banner.js";
 import { OAUTH_PROVIDERS } from "../services/oauth-flow.js";
 import { startPanelMcpHttpServer, type PanelMcpHttpServer } from "./panel-mcp-http.js";
 import { codexRequiredTools, resolveHttpLaneComfyToolMode } from "./http-backend-tools.js";
@@ -289,6 +292,8 @@ import type { ToolMode } from "../transport/cli.js";
 import { dedupeAudioRefs, splitAudioAttachments } from "./audio-attachment.js";
 import { startPanelConsoleHttpServer, type PanelConsoleHttpServer } from "./panel-console-http.js";
 import type { AgentBackend, BackendId } from "./agent-backend.js";
+import { DshBackend } from "./dsh-backend.js";
+import { turnErrorMessage as dshErrorMessage } from "./dsh-errors.js";
 import { readComfyuiCrashLog, formatCrashNote, formatNoCrashSignatureNote } from "../services/crash-log.js";
 import { QueueMonitor } from "../services/queue-monitor.js";
 import { formatQueueNote } from "./queue-note.js";
@@ -1133,7 +1138,7 @@ export function createPanelTemplateRelayWiring(options: {
   };
 }
 
-export async function runPanelOrchestrator(): Promise<void> {
+export async function runPanelOrchestrator(options: { controlStdio?: boolean } = {}): Promise<void> {
   const completionFence = new RunCompletionIdempotencyFence();
   /** Stable completion keys held by accepted queue items until the real turn ack. */
   const completionFenceTokens = new Map<string, string>();
@@ -1263,6 +1268,15 @@ export async function runPanelOrchestrator(): Promise<void> {
   // lockPort / ports were resolved and pinned at the top of this function.
   const lockPath = orchLockPath(lockPort);
   const bridge = startUiBridge(lockPort, bridgeToken, bridgeHost);
+  bridge.identityProbeReply = buildSessionEpochFrame;
+  const stopAdmission = options.controlStdio ? new StopAdmission() : undefined;
+  if (stopAdmission) bridge.stopAdmission = stopAdmission;
+  const trackWork = <T>(run: () => Promise<T>): Promise<T> => {
+    if (!stopAdmission) return run();
+    const release = stopAdmission.begin();
+    try { return run().finally(release); }
+    catch (error) { release(); throw error; }
+  };
   // Starts empty intentionally: a newly connected panel must be able to clear
   // rows left by an older process before this process sees any progress files.
   const downloadSnapshots = new DownloadProgressSnapshots();
@@ -1702,6 +1716,7 @@ export async function runPanelOrchestrator(): Promise<void> {
     bridge.push(
       {
         type: "agent_status",
+        ...(status.sessionId ? { session_id: status.sessionId } : {}),
         ...(typeof status.contextPct === "number" ? { context_pct: status.contextPct } : {}),
         ...(typeof status.used === "number" ? { used: status.used } : {}),
         ...(typeof status.contextWindow === "number" ? { context_window: status.contextWindow } : {}),
@@ -1923,6 +1938,7 @@ export async function runPanelOrchestrator(): Promise<void> {
     "gemini",
     "antigravity",
     "pi",
+    "dsh",
     "grok",
     "qwen",
     // Simple api-key providers (glm/kimi/moonshot) come from the registry.
@@ -1937,16 +1953,7 @@ export async function runPanelOrchestrator(): Promise<void> {
   const defaultBackend = KNOWN_BACKENDS.has(backendId) ? backendId : "claude";
   const AGENT_KEY_SEP = "::";
   const tabBackends = new Map<string, string>(); // panel tabId -> selected backend
-  // #376: the model label advertised in a tab's ready banner (sent at hello, before
-  // the SDK reports the real model). onSession re-sends a corrected banner when the
-  // resolved model differs from what's stored here. A tab with NO entry never got a
-  // greeting (a resume/reconnect), so it must never be "corrected".
-  const advertisedBannerModel = new Map<string, string>();
-  // The SDK-resolved model per tab, learned from the session/init event. Kept so a
-  // greeting emitted AFTER the model is already known (the onSession-before-greeting
-  // race) can label itself correctly instead of showing the pre-init default.
-  // Tagged with the backend that resolved it: the entry survives a backend switch.
-  const resolvedModelByTab = new Map<string, { backend: string; model: string }>();
+  const readyBanners = new ReadyBanners();
   const headlessTabs = new Set<string>(); // tabs with no ComfyUI canvas (mobile/remote) — deliver renders in-turn
   // The UUID stamped on the NEXT panel command for a tab — the per-workflow
   // COMMAND FENCE (#570 P0c, kept under #884 because it is a ROUTING guard, not
@@ -2043,6 +2050,7 @@ export async function runPanelOrchestrator(): Promise<void> {
   try {
     panelImageRelayServer = await startPanelImageRelayServer({
       bridge,
+      stopAdmission,
       resolvePanelAgent: panelImageRelayAgentFor,
       resolvePanelTab: scopeToRealTab,
       resolveCurrentTarget: () => ({
@@ -2078,6 +2086,7 @@ export async function runPanelOrchestrator(): Promise<void> {
   try {
     panelTemplateRelayServer = await startPanelTemplateRelayServer({
       bridge,
+      stopAdmission,
       ...panelTemplateRelayWiring,
     });
     panelTemplateRelayEndpoint = panelTemplateRelayServer.endpointUrl;
@@ -2386,6 +2395,10 @@ export async function runPanelOrchestrator(): Promise<void> {
   // the backend label recomputed from the tab's actual backend id. Falls back to
   // the shared append when the env probe produced nothing (envCaps undefined).
   const systemAppendForBackend = (bId: string): string => {
+    if (bId === "dsh") {
+      const labels = resolveBackends(bId);
+      return buildDshSystemAppend(envCaps ? { ...envCaps, ...labels } : undefined);
+    }
     if (!envCaps) return panelSystemAppend;
     const { backend, otherBackendAvailable } = resolveBackends(bId);
     // Already the default's label → reuse the shared string (no rebuild).
@@ -2407,6 +2420,7 @@ export async function runPanelOrchestrator(): Promise<void> {
   // The persona is live-applied here; the other prompts are read fresh at each
   // session/turn, so they take effect on the next spawn without an explicit push.
   registerPrompt("panel.persona", "Panel agent persona (all backends)", PANEL_SYSTEM_APPEND, "Injected into every backend; applies live to running agents.");
+  registerPrompt(DSH_PROMPT_ID, "DSH panel instructions", DSH_PANEL_PERSONA, "DSH only; next new session. Existing history is not rewritten. Maximum total append: 8 KiB.");
   registerPrompt("backend.ollama", "Ollama / OpenRouter base prompt", OLLAMA_SYSTEM_PROMPT, "Applies on the next local/OpenRouter session.");
   registerPrompt("proposer.modelCard", "Model Explorer “Ask AI” curator", MODEL_CARD_SYSTEM, "Applies to the next Ask-AI proposal.");
   onPromptsChanged(() => { void refreshEnvCapabilities(); });
@@ -2478,6 +2492,7 @@ export async function runPanelOrchestrator(): Promise<void> {
         // tab id and would remap non-default lanes to the wrong credential.
         (agentKey) => agentKey,
         () => manifestOutcomeTarget,
+        (key) => key === sharedKeyFor("dsh") && resolveHttpLaneComfyToolMode() === "compact",
       );
     } catch (err) {
       logger.error(
@@ -2498,6 +2513,7 @@ export async function runPanelOrchestrator(): Promise<void> {
   const consoleToken = randomBytes(24).toString("hex");
   try {
     panelConsoleHttp = await startPanelConsoleHttpServer({
+      stopAdmission,
       port: consolePort,
       bridgePort,
       comfyuiUrl,
@@ -2646,6 +2662,32 @@ export async function runPanelOrchestrator(): Promise<void> {
       panelToolsRetraction(backend, panelMcpHttp !== null) +
       inheritedMcpRetraction(backend);
     try {
+    if (backend === "dsh") {
+      return new DshBackend({
+        cwd: comfyuiPath ?? process.cwd(),
+        comfyuiUrl,
+        initialRoute: currentModelFor("dsh"),
+        systemAppend: assertDshAppendBudget(sysAppend),
+        mcpServers: makeHttpBackendMcpServers(key),
+        blind: anyTabBlind,
+        onFileReferences: (count) =>
+          pushSayToConversation(key, (locale) =>
+            trFor(locale, "say.dsh_file_references", "DSH will use file references for attachments without previews ({count}).", { count }),
+          ),
+        send: (command, timeoutMs) =>
+          bridge.send(command as Parameters<typeof bridge.send>[0], { tabId: key, timeoutMs }),
+        models: (list, current) => {
+          const rows = list.map((m) => ({
+            value: m.id, displayName: m.label ?? m.id,
+            supportsEffort: m.supportsEffort, supportedEffortLevels: m.supportedEffortLevels,
+          }));
+          modelsByBackend.set("dsh", Promise.resolve(rows));
+          for (const tab of conversationDeliveryTabs(key, "models")) {
+            pushModelsFrame(bridge, tab, rows, current, "dsh");
+          }
+        },
+      });
+    }
     if (backend === "codex") {
       return new CodexBackend({
         cwd: comfyuiPath ?? process.cwd(),
@@ -2844,7 +2886,9 @@ export async function runPanelOrchestrator(): Promise<void> {
     if (!pb) {
       try {
       const simpleKeyReg = simpleKeyProvider(backend);
-      pb = simpleKeyReg
+      pb = backend === "dsh"
+        ? new DshBackend({ cwd: comfyuiPath ?? process.cwd(), catalogProbe: true })
+        : simpleKeyReg
         ? makeOpenAiKeyBackend(simpleKeyReg)
         : backend === "codex"
           ? new CodexBackend({ cwd: comfyuiPath ?? process.cwd(), model: codexModel })
@@ -3012,15 +3056,10 @@ export async function runPanelOrchestrator(): Promise<void> {
       // duplicates). Per tab: each participating tab advertised its own banner.
       // Banner corrections are "say" frames (mirror-safe) — viewers via mirror.
       for (const panelTab of conversationDeliveryTabs(key, "say")) {
-        if (typeof model === "string" && model.trim()) resolvedModelByTab.set(panelTab, { backend: backendForTab(panelTab), model });
-        const corrected = bannerCorrection({
-          backend: backendForTab(panelTab),
-          advertisedLabel: advertisedBannerModel.get(panelTab),
-          resolvedModel: model,
-          customBaseUrl,
-        });
+        const socket = bridge.tabSocketKey(panelTab);
+        if (!socket) continue;
+        const corrected = readyBanners.resolve(socket, backendForTab(panelTab), model, customBaseUrl);
         if (corrected) {
-          advertisedBannerModel.set(panelTab, model as string);
           bridge.push({ type: "say", text: corrected }, panelTab);
         }
       }
@@ -3156,7 +3195,14 @@ export async function runPanelOrchestrator(): Promise<void> {
   // without this the stale copy would still reach the agent claiming to be the
   // run it queued. Only ever removes an injected `completionOnly` item.
   RunCompletions.setRevoker(
-    (panelTabId, token) => manager.revokeEvent(agentKeyFor(panelTabId), token),
+    (panelTabId, token) => {
+      if (!manager.revokeEvent(agentKeyFor(panelTabId), token)) return false;
+      // A revoked copy was never read. Retire only its reservation, so
+      // re-correlation can issue the same key again and a large eviction
+      // cannot leave an unbounded set of active claims behind.
+      releaseCompletionFence(token);
+      return true;
+    },
     (panelTabId) => flushRunCompletions(panelTabId),
   );
 
@@ -3318,6 +3364,7 @@ export async function runPanelOrchestrator(): Promise<void> {
     // guaranteed record — a stderr reader that has stopped consuming is a broken
     // environment, and losing the disclosure would undercut the whole
     // in-memory-journal tradeoff.)
+    if (byTab.size === 0) return;
     const record = [...byTab]
       .map(([panelTab, { runs, sealed }]) =>
         [
@@ -3530,6 +3577,11 @@ export async function runPanelOrchestrator(): Promise<void> {
     // Release the scheduling reservation BEFORE re-arming the journal. The
     // journal's release hook immediately flushes a replacement agent, so the
     // replay must be able to reclaim the identity in the same call stack.
+    releaseCompletionFence(token);
+    RunCompletions.release(token, { carried });
+  }
+
+  function releaseCompletionFence(token: string): void {
     const identity = completionFenceTokens.get(token);
     if (identity && !completionFence.release(identity)) {
       logger.warn(
@@ -3537,7 +3589,6 @@ export async function runPanelOrchestrator(): Promise<void> {
       );
     }
     if (identity) completionFenceTokens.delete(token);
-    RunCompletions.release(token, { carried });
   }
 
   // Flag the mobile mirror picker's "session attached" (green) dot from live agents.
@@ -3968,11 +4019,6 @@ export async function runPanelOrchestrator(): Promise<void> {
     logger.info("[panel-orchestrator] provider key saved → readiness + models refreshed + keyed agents rebuilt");
   });
 
-  // Debounce the connect ack: the panel re-sends `hello` on reconnect and on
-  // workflow-title changes, which would otherwise stack duplicate greetings.
-  const lastAckAt = new Map<string, number>();
-  const ACK_DEBOUNCE_MS = 4000;
-
   // The account's real model list — probed once from the SDK (the only way that
   // works on the subscription lane) and cached. Pushed to each tab so the
   // panel's model/effort picker reflects what's actually available, with each
@@ -4003,7 +4049,8 @@ export async function runPanelOrchestrator(): Promise<void> {
               ),
             )
             .catch((err) => {
-              logger.warn(`[panel-orchestrator] ${backend} model probe failed: ${err instanceof Error ? err.message : String(err)}`);
+              const detail = backend === "dsh" ? dshErrorMessage(err) : err instanceof Error ? err.message : String(err);
+              logger.warn(`[panel-orchestrator] ${backend} model probe failed: ${detail}`);
               return [] as ModelRow[];
             })
         : fetchSupportedModels(model);
@@ -4080,6 +4127,7 @@ export async function runPanelOrchestrator(): Promise<void> {
   // model for claude; the env override (or account default = the list's own
   // current) for codex/gemini.
   function currentModelFor(backend: string): string | undefined {
+    if (backend === "dsh") return (probeBackends.get(backend) as DshBackend | undefined)?.currentModel();
     if (backend === "codex") return codexModel;
     if (backend === "gemini") return geminiModel;
     if (backend === "antigravity") return antigravityModel;
@@ -4129,8 +4177,10 @@ export async function runPanelOrchestrator(): Promise<void> {
   }
   function pushModels(panelTabId: string): void {
     const backend = backendForTab(panelTabId);
+    const socket = bridge.tabSocketKey(panelTabId);
     void ensureModels(backend)
       .then((models) => {
+        if (!socket || bridge.tabSocketKey(panelTabId) !== socket || backendForTab(panelTabId) !== backend) return;
         // `backend` rides on the models frame so the panel's picker reflects the
         // provider THIS tab selected (single-port multi-provider). `current`
         // reports the model this tab will ACTUALLY spawn with: the picker's
@@ -4253,6 +4303,8 @@ export async function runPanelOrchestrator(): Promise<void> {
   let runCompletionWatchdog: RunCompletionWatchdog | undefined;
 
   bridge.onPanelMessage = (event) => {
+    if (stopAdmission?.stopping) return;
+    stopAdmission?.noteWork();
     // Connect ack: the instant a panel tab connects, the orchestrator announces
     // itself so "connected" means "a real agent is attending" — not merely "a
     // socket is open." A bare/undriven bridge stays silent, so the panel can
@@ -4453,7 +4505,7 @@ export async function runPanelOrchestrator(): Promise<void> {
       // skip the probe for corroborated claims (booting pods answer late —
       // readiness is the connector's job).
       const helloUrl = (event as { comfyui_url?: unknown }).comfyui_url;
-      void (async () => {
+      void trackWork(async () => {
         const verdict = await judgeHelloRetarget({
           helloUrl,
           currentUrl: comfyuiUrl,
@@ -4491,7 +4543,7 @@ export async function runPanelOrchestrator(): Promise<void> {
           );
         }
         applyComfyuiUrl(helloUrl);
-      })();
+      });
       // Re-advertise the secure bridge on EVERY hello, not just when the URL
       // changes: advertiseBridge's own retries are short (~3s) and can race a
       // pod-side ComfyUI restart, permanently leaving the pod's stored bridge
@@ -4784,9 +4836,10 @@ export async function runPanelOrchestrator(): Promise<void> {
       // Re-push the last usage so the context meter isn't blank after a reload.
       const lastStatus = manager.lastStatusFor(key);
       if (lastStatus) pushStatus(panelTab, lastStatus);
-      const now = Date.now();
-      if (now - (lastAckAt.get(panelTab) ?? 0) < ACK_DEBOUNCE_MS) return;
-      lastAckAt.set(panelTab, now);
+      const socket = bridge.tabSocketKey(panelTab);
+      const probe = socket && readyBanners.begin(socket, panelTab, backend);
+      if (!probe) return;
+      const currentProbe = () => probe.current(bridge.tabSocketKey(panelTab), backendForTab(panelTab));
       const isCx = backend === "codex";
       const isCg = backend === "chatgpt";
       const isGm = backend === "gemini";
@@ -4879,8 +4932,11 @@ export async function runPanelOrchestrator(): Promise<void> {
         : ensureModels(backend)
       )
         .then((models) => {
+          if (!currentProbe()) return;
           if (models.length) {
-            const agentLabel = reg
+            const agentLabel = backend === "dsh"
+              ? (manager.modelOverrideFor(key) ?? currentModelFor(backend) ?? models[0].value)
+              : reg
               ? (openAiKeyProviderModel(reg) ?? (models[0] as { value?: string }).value ?? reg.ackFallbackLabel)
               : isCx
               ? (codexModel ?? (models[0] as { value?: string }).value ?? "Codex")
@@ -4955,13 +5011,8 @@ export async function runPanelOrchestrator(): Promise<void> {
             // Keyed on the panel's raw hint (whether it BELIEVES it has a thread), not on
             // whether we armed it — an unowned-and-dropped hint still means the panel is
             // showing prior content, so a greeting atop it would be redundant.
-            if (!resumeHint) {
-              // Prefer an ALREADY-resolved model if the SDK init raced ahead of this
-              // greeting (#376) — otherwise the pre-init label. Remember what we
-              // advertised so the onSession correction re-sends only on a real
-              // mismatch.
-              const bannerLabel = greetingLabel(resolvedModelByTab.get(panelTab), backend, agentLabel);
-              advertisedBannerModel.set(panelTab, bannerLabel);
+            const bannerLabel = !resumeHint && probe.greeting(agentLabel);
+            if (bannerLabel) {
               bridge.push(
                 { type: "say", text: readyBannerText(backend, bannerLabel, customBaseUrl) },
                 panelTab,
@@ -4988,6 +5039,8 @@ export async function runPanelOrchestrator(): Promise<void> {
                 // tests); stripping it keeps all 15 say.degraded.* fallbacks the same shape, so
                 // a catalog never has to guess which ones include the marker.
                 dtr(backend, reg.degradedMessage.replace(/^⚠️\s*/u, ""))
+              : backend === "dsh"
+              ? dtr("dsh", "DSH could not start its ACP profile. Check dsh --profile acp and the Node version on the MCP host, then reconnect.")
               : isCx
               ? dtr("codex", "The background agent isn't responding — the Codex app-server couldn't start. Make sure Codex is installed and signed in (run `codex login`), then Disconnect → Connect to retry.")
               : isCg
@@ -5019,6 +5072,7 @@ export async function runPanelOrchestrator(): Promise<void> {
           }
         })
         .catch(() => {
+          if (!currentProbe()) return;
           bridge.push({ type: "ack", ok: false, kind: "degraded" }, panelTab);
         });
       return;
@@ -5058,6 +5112,7 @@ export async function runPanelOrchestrator(): Promise<void> {
           bridge.broadcastTabList(); // live agent dropped on backend switch → refresh dot
         }
       }
+      if (prev !== reqBackend) readyBanners.forget(bridge.tabSocketKey(panelTab));
       tabBackends.set(panelTab, reqBackend);
       // #884 gate-3 confirm (P0) — same rule as the hello switch path: the tab
       // now belongs to another conversation, so any in-flight turn of a
@@ -5159,7 +5214,7 @@ export async function runPanelOrchestrator(): Promise<void> {
       // bypass that re-admits #556/#571 (background pin) and #259 (not-open pin). Resolve
       // async through the shared helper, failing at pin time before the store is written.
       if (mode === "pinned") {
-        void (async () => {
+        void trackWork(async () => {
           const ctx = makePanelToolCtx(bridge, panelTab, workflowTargets);
           const res = await resolvePinTarget(ctx, String(path), filename);
           // Superseded by a newer target event while we were validating — drop silently
@@ -5179,7 +5234,7 @@ export async function runPanelOrchestrator(): Promise<void> {
               filename: res.pinFilename,
             }),
           );
-        })().catch((err) => {
+        }).catch((err) => {
           if (!isCurrent()) return;
           bridge.push(
             {
@@ -5424,7 +5479,7 @@ export async function runPanelOrchestrator(): Promise<void> {
         }
         selfRestarter?.requestApplyPolicyRefresh();
       }
-      void (async () => {
+      void trackWork(async () => {
         const token = await ensurePairListener();
         let url: string;
         if (mode === "tunnel") {
@@ -5465,7 +5520,7 @@ export async function runPanelOrchestrator(): Promise<void> {
         const durability = pairUrlDurability({
           mode,
           stableToken: envPairToken !== null || pairTokenPersisted,
-          autoRestart: canSelfRestart(),
+          autoRestart: !stopAdmission && canSelfRestart(),
         });
         logger.info(
           `[panel-orchestrator] pairing URL minted (${mode}) — ` +
@@ -5475,7 +5530,7 @@ export async function runPanelOrchestrator(): Promise<void> {
         );
         const auto_update = pairAutoUpdateDisclosure(autoUpdateGateInput());
         bridge.push({ type: "pair_url", mode, url, durability, auto_update }, tabId);
-      })().catch((err) => {
+      }).catch((err) => {
         bridge.push(
           { type: "pair_error", mode, error: err instanceof Error ? err.message : String(err) },
           tabId,
@@ -5528,6 +5583,11 @@ export async function runPanelOrchestrator(): Promise<void> {
     // One-shot: ignores the tunnel gate for this tick only.
     if (event.type === "apply_updates_now") {
       const tabId = event.tab_id;
+      if (stopAdmission) {
+        if (tabId) bridge.push({ type: "ack", ok: false, kind: "apply_updates_now",
+          message: "The application that started this orchestrator manages its updates." }, tabId);
+        return;
+      }
       logger.info("[panel-orchestrator] apply_updates_now — checking and applying updates (bypass tunnel gate)");
       void selfRestarter?.updateTick({ forceApply: true });
       if (tabId) {
@@ -5548,7 +5608,7 @@ export async function runPanelOrchestrator(): Promise<void> {
       const tool = typeof ev.tool === "string" ? ev.tool : "";
       const toolArgs =
         ev.args && typeof ev.args === "object" ? (ev.args as Record<string, unknown>) : {};
-      void (async () => {
+      void trackWork(async () => {
         // Name-level whitelist plus, for consolidated tools, action-level scope
         // (see call-tool-admission.ts). The name-refusal string is unchanged.
         const denied = callToolAdmission(tool, toolArgs);
@@ -5574,7 +5634,7 @@ export async function runPanelOrchestrator(): Promise<void> {
           tabId,
         );
         logger.info(`[panel-orchestrator] call_tool ${tool} → ${result.isError ? "error" : "ok"} (tab ${tabId.slice(0, 8)})`);
-      })().catch((err) => {
+      }).catch((err) => {
         bridge.push(
           { type: "tool_result", cid, tool, ok: false, error: err instanceof Error ? err.message : String(err) },
           tabId,
@@ -5719,7 +5779,7 @@ export async function runPanelOrchestrator(): Promise<void> {
       // cannot hook in-process — a promise we can't enforce must say so out
       // loud, exactly like the old-orchestrator ack warning. API/local lanes
       // (ollama/glm/kimi/…) carry only our tool surface, so they get no scare.
-      const CLI_NATIVE_TOOL_BACKENDS = new Set(["codex", "gemini", "grok", "qwen", "antigravity", "pi", "copilot"]);
+      const CLI_NATIVE_TOOL_BACKENDS = new Set(["dsh", "codex", "gemini", "grok", "qwen", "antigravity", "pi", "copilot"]);
       const tabBackend = backendForTab(tabId);
       if (changed && nextBlind && CLI_NATIVE_TOOL_BACKENDS.has(tabBackend)) {
         bridge.push(
@@ -5749,7 +5809,7 @@ export async function runPanelOrchestrator(): Promise<void> {
           : isEffort(event.effort)
             ? event.effort
             : undefined;
-      void (async () => {
+      void trackWork(async () => {
         let nextModel = reqModel;
         // Guard: never switch to a model the account can't use — an unknown id
         // makes the SDK session hang on init. (Defense in depth; the panel only
@@ -5769,7 +5829,7 @@ export async function runPanelOrchestrator(): Promise<void> {
         }
         const applied = await manager.setOptions(agentKeyFor(tabId), { model: nextModel, effort: nextEffort });
         bridge.push(optionsAckFrame(applied, meta), tabId);
-      })().catch((err) => {
+      }).catch((err) => {
         const message = `${err?.message ?? err}`;
         // Legacy contract: old clients only understand the say. A rid-stamped
         // request ALSO gets an ok:false options ack so the correlating client
@@ -6214,7 +6274,7 @@ export async function runPanelOrchestrator(): Promise<void> {
       const filename = typeof ev.filename === "string" ? ev.filename : "upload";
       const mime = typeof ev.mime === "string" ? ev.mime : "image/png";
       const b64 = typeof ev.data_base64 === "string" ? ev.data_base64 : "";
-      void (async () => {
+      void trackWork(async () => {
         try {
           if (!b64) throw new Error("no data");
           const buf = Buffer.from(b64, "base64");
@@ -6231,7 +6291,7 @@ export async function runPanelOrchestrator(): Promise<void> {
             tabId,
           );
         }
-      })();
+      });
       return;
     }
 
@@ -6245,9 +6305,9 @@ export async function runPanelOrchestrator(): Promise<void> {
       // Receipt first: it is how the panel tells this orchestrator from an older
       // one that drops the frame (see civitaiFileAck).
       bridge.push(civitaiFileAck(event as { cid?: unknown }), tabId);
-      void answerCivitaiFileFrame(
+      void trackWork(() => answerCivitaiFileFrame(
         event as { cid?: unknown; version_id?: unknown; file_type?: unknown; format?: unknown },
-      ).then((reply) => {
+      )).then((reply) => {
         bridge.push(reply, tabId);
         logger.info(
           `[panel-orchestrator] civitai_file → ${reply.ok ? `ok (${reply.bytes}B)` : `refused (${reply.code})`} (tab ${tabId.slice(0, 8)})`,
@@ -6508,6 +6568,15 @@ export async function runPanelOrchestrator(): Promise<void> {
       }
       return;
     }
+    // A browser joining a live DSH agent missed its session frame. Bind
+    // the thread when it sends, never while it may be browsing old history.
+    if (backendForTab(event.tab_id) === "dsh") {
+      const key = agentKeyFor(event.tab_id);
+      const sid = manager.lastStatusFor(key)?.sessionId;
+      if (sid && sid === sessionStore.get(key)) {
+        bridge.push({ type: "session", session_id: sid }, event.tab_id);
+      }
+    }
     manager.send(agentKeyFor(event.tab_id), outText, sendOpts);
   };
 
@@ -6526,34 +6595,21 @@ export async function runPanelOrchestrator(): Promise<void> {
   // apply_manifest that pulls many files would otherwise fire one turn per file,
   // so completions accumulate per agent for a short window and flush as ONE event.
   const DOWNLOAD_DONE_DEBOUNCE_MS = 1500;
-  // agentKey → { download identity → {name, terminal status} } accumulated since
-  // the last flush, plus the epoch-ms deadline (extended by each new completion)
-  // at which we emit. Keyed by download IDENTITY (row.id), not display name, so
-  // two distinct downloads sharing a filename in one batch don't overwrite each
-  // other and hide a failure (codex).
-  // Each pending terminal carries its attempt epoch + (id,target) supersession key so a
-  // newer live attempt for the SAME logical download can evict a queued FAILED/done
-  // before it fires (panel#489).
+  // Keep the URL id for job record checks and the destination for replacement
+  // attempts. A basename alone cannot distinguish two folders or servers.
+  interface PendingDownload {
+    id?: string;
+    target?: string;
+    destinationId?: string;
+    name: string;
+    status: string;
+    error?: string;
+    attempt?: number;
+    recordDisagrees?: boolean;
+  }
   const downloadDonePending = new Map<
     string,
-    {
-      downloads: Map<
-        string,
-        {
-          // #1574 — the PROGRESS/tray id. The record cross-check at the flush needs it, and
-          // it is a different identity from the job's public `id`.
-          id?: string;
-          target?: string;
-          name: string;
-          status: string;
-          error?: string;
-          attempt?: number;
-          supKey: string;
-          recordDisagrees?: boolean;
-        }
-      >;
-      flushAt: number;
-    }
+    { downloads: Map<string, PendingDownload>; flushAt: number }
   >();
   // Resolve which agent to wake for a settled download row (#547/#884). New
   // rows are stamped with the OWNING agent key (`orchestrator::<backend>`) —
@@ -6695,10 +6751,7 @@ export async function runPanelOrchestrator(): Promise<void> {
       const updated = typeof row.updated === "number" ? row.updated : now;
       parsed.push({ full, row, status: row.status, updated });
     }
-    // Phase 2: newest attempt epoch per (id, target) (panel#489). A same-URL retry
-    // reuses the deterministic id, so this distinguishes attempt N+1 from attempt N's
-    // abandoned transfer — while the (id, target) scope keeps a concurrent LOCAL and
-    // POD download of the same URL (#269) independent (neither supersedes the other).
+    // Newest attempts by source and destination within each ComfyUI target.
     // Dead "downloading" writers (>60s stale) are excluded so a crashed attempt can't
     // shadow a real terminal; terminal rows are always kept (the newer attempt that
     // supersedes may itself have already finished).
@@ -6706,30 +6759,15 @@ export async function runPanelOrchestrator(): Promise<void> {
       .filter((p) => p.status !== "downloading" || now - p.updated <= 60000)
       .map((p) => p.row);
     const newestAttemptByKey = newestAttemptEpochs(freshForAttempts);
-    // A newer attempt for an (id, target) invalidates any terminal event STILL PENDING
-    // for that same download from an abandoned attempt (the cross-tick case: attempt N's
-    // terminal was observed and queued on an earlier poll, then attempt N+1's row
-    // appeared). Evict the superseded entry from every agent's debounce bucket so no
-    // "download FAILED" turn fires against a download that is actually still progressing.
+    // Apply the same decision to terminals already queued on a previous poll.
     for (const bucket of downloadDonePending.values()) {
       for (const [idKey, entry] of bucket.downloads) {
-        if (entry.attempt === undefined) continue;
-        const newest = newestAttemptByKey.get(entry.supKey);
-        if (newest !== undefined && newest > entry.attempt) bucket.downloads.delete(idKey);
+        if (isSupersededAttempt(entry, newestAttemptByKey)) bucket.downloads.delete(idKey);
       }
     }
     const downloads: Array<Record<string, unknown>> = [];
     for (const { full, row, status, updated } of parsed) {
-      // panel#489: a row from a SUPERSEDED attempt (older `attempt` epoch than the newest
-      // attempt for this (id, target)) is a late artifact of the abandoned attempt a retry
-      // replaced. Drop it entirely — a superseded TERMINAL fires no FAILED/done agent
-      // event, and a superseded "downloading" row is kept off the tray + idle-stop veto so
-      // it can't contradict or duplicate the live retry. Re-read before unlinking so a
-      // writer that replaced the file between the parse above and here isn't clobbered
-      // (only remove a file that STILL belongs to a superseded attempt). Per-attempt files
-      // mean the retry writes a DIFFERENT file, so both coexist and this is deterministic
-      // — never a shared-file race. A genuinely-current row (no newer attempt) is
-      // unaffected and still shows/emits.
+      // Read the file again before pruning. The writer may have replaced it.
       if (isSupersededAttempt(row, newestAttemptByKey)) {
         try {
           const cur = JSON.parse(readFileSync(full, "utf8")) as Record<string, unknown>;
@@ -6750,33 +6788,11 @@ export async function runPanelOrchestrator(): Promise<void> {
           // one turn, not N.
           const key = resolveDownloadAgentKey(row);
           if (key && manager.hasLiveAgent(key)) {
-            const bucket =
-              downloadDonePending.get(key) ??
-              {
-                downloads: new Map<
-                  string,
-                  {
-                    id?: string;
-                    target?: string;
-                    name: string;
-                    status: string;
-                    error?: string;
-                    attempt?: number;
-                    supKey: string;
-                    recordDisagrees?: boolean;
-                  }
-                >(),
-                flushAt: 0,
-              };
-            // Identify each pending download by its (id, target) supersession key — NOT
-            // the id alone: a concurrent LOCAL + POD transfer of the same URL shares an id
-            // but must produce TWO #547 outcomes, and the same key lets a newer attempt
-            // evict this entry above. Fall back to the file path when the row has no id.
+            const bucket = downloadDonePending.get(key) ??
+              { downloads: new Map<string, PendingDownload>(), flushAt: 0 };
             const supKey = downloadAttemptKey(row) ?? ` ${full}`;
             bucket.downloads.set(supKey, {
-              // #1574 — CARRY THE ROW ID. Without it the record cross-check at the flush has
-              // nothing to match a job against, silently agrees with everything, and the
-              // whole disclosure is a no-op. That is exactly how the first version shipped.
+              destinationId: typeof row.destinationId === "string" ? row.destinationId : undefined,
               id: typeof row.id === "string" ? row.id : undefined,
               // (id, target) is the row identity — id alone collides for a concurrent
               // LOCAL + POD transfer of the same URL (review).
@@ -6785,7 +6801,6 @@ export async function runPanelOrchestrator(): Promise<void> {
               status: String(status),
               error: boundedDownloadError(row.error),
               attempt: typeof row.attempt === "number" ? row.attempt : undefined,
-              supKey,
             });
             bucket.flushAt = now + DOWNLOAD_DONE_DEBOUNCE_MS;
             downloadDonePending.set(key, bucket);
@@ -6824,9 +6839,7 @@ export async function runPanelOrchestrator(): Promise<void> {
       // a queued terminal cancelled by a newer live attempt. Don't fire an empty
       // "download_done" turn in that case.
       if (settled.length === 0) continue;
-      // #1150 — a corrected retry of a 404 is a DIFFERENT id writing the SAME
-      // filename, so the (id, target) eviction above cannot see it. The live rows
-      // are already in hand this tick; markSupersededByLive asks them by name.
+      // Older writers may lack the destination needed for exact eviction.
       markSupersededByLive(settled, downloads);
       // #1574 — DROP a completion this orchestrator's own status tool would contradict.
       //
@@ -7428,6 +7441,12 @@ export async function runPanelOrchestrator(): Promise<void> {
   );
 
   let shuttingDown = false;
+  let cleanupFailed = false;
+  const noteCleanupFailure = () => { cleanupFailed = true; };
+  const closeOwned = async (close: () => Promise<unknown>) => {
+    try { await close(); }
+    catch { cleanupFailed = true; }
+  };
   /** Everything shutdown does EXCEPT exiting — shared with the self-restarter,
    *  which spawns its replacement first and exits itself after this settles. */
   const teardownCore = async () => {
@@ -7443,6 +7462,7 @@ export async function runPanelOrchestrator(): Promise<void> {
     selfRestarter?.stop();
     clearInterval(downloadTimer);
     clearInterval(queueStatusTimer);
+    clearInterval(trainingReconcileTimer);
     if (readvertiseTimer) clearInterval(readvertiseTimer);
     QueueMonitor.stop();
     // Remove OUR nonced progress dir (startup reaps previous lives') so the
@@ -7455,18 +7475,20 @@ export async function runPanelOrchestrator(): Promise<void> {
     unsubscribeSecrets();
     unsubscribeAgentSecrets();
     setApplyMcpReload(undefined);
-    await manager.stopAll();
+    await closeOwned(() => manager.stopAll(stopAdmission?.stopping === true));
+    if (callToolClientPromise) await closeOwned(async () => (await callToolClientPromise!)?.close());
     // Dispose the readiness-probe backends (kills each Codex/Gemini CLI child).
     for (const pb of probeBackends.values()) {
-      if (pb.close) await pb.close().catch(() => {});
+      if (pb.close) await closeOwned(() => pb.close!());
     }
     // Tear down the loopback panel HTTP MCP (codex/gemini mode only).
-    if (panelMcpHttp) await panelMcpHttp.stop().catch(() => {});
-    if (panelConsoleHttp) await panelConsoleHttp.stop().catch(() => {});
-    if (panelImageRelayServer) await panelImageRelayServer.close().catch(() => {});
-    if (panelTemplateRelayServer) await panelTemplateRelayServer.close().catch(() => {});
+    if (panelMcpHttp) await panelMcpHttp.stop().catch(noteCleanupFailure);
+    if (panelConsoleHttp) await panelConsoleHttp.stop().catch(noteCleanupFailure);
+    if (panelImageRelayServer) await panelImageRelayServer.close().catch(noteCleanupFailure);
+    if (panelTemplateRelayServer) await panelTemplateRelayServer.close().catch(noteCleanupFailure);
+    try { pairTunnel?.stop(); } catch { cleanupFailed = true; }
     secureBridge?.stop();
-    await bridge.stop();
+    await closeOwned(() => bridge.stop());
     // Only remove the lockfile if it still names us — avoid clobbering a fresh
     // orchestrator that may have replaced us.
     try {
@@ -7533,24 +7555,21 @@ export async function runPanelOrchestrator(): Promise<void> {
   // resume from the durable store and the panel reconnects on its own.
   // Default ON; disable with COMFYUI_MCP_AUTO_UPDATE_DISABLE=1 (restart-only
   // opt-out: COMFYUI_MCP_AUTORESTART=0).
+  // Stop and self-restart must both protect the same in-memory work. A
+  // failed-start mailbox (#256), undelivered run (#468) or validated answer
+  // (#486) would disappear even if every provider process looked idle.
+  const workBlocker = (): string | undefined => {
+    if (manager.hasHeldMail()) return "held_messages";
+    if (!manager.allIdle()) return "agent_busy";
+    if ([...heldDuringGen.values()].some(msgs => msgs.length)) return "messages_held_for_generation";
+    if (RunCompletions.hasOutstanding()) return "undelivered_run";
+    if (AskAnswers.hasOutstanding()) return "undelivered_answer";
+    if (QueueMonitor.isBusy()) return "generation_active";
+    if (!downloadsIdleForRestart(downloadingRows.length, downloadDonePending.size)) return "downloads_pending";
+    return undefined;
+  };
   selfRestarter = new SelfRestarter({
-    allIdle: () =>
-      manager.allIdle() &&
-      // Failed-start held mail (issue #256): teardown erases it, so a restart
-      // while it's parked would silently drop the messages awaiting re-delivery.
-      // (allIdle() already covers this; kept explicit alongside heldDuringGen so
-      // the gate reads as the full "nothing queued or held" contract.)
-      !manager.hasHeldMail() &&
-      ![...heldDuringGen.values()].some((msgs) => msgs.length > 0) &&
-      // Undelivered run completions (#468) are in-memory like the held mail
-      // above, so teardown erases them too. A restart while one is journaled
-      // would silently drop the render result the agent was promised — exactly
-      // the failure this whole path exists to prevent. Wait for it to land.
-      !RunCompletions.hasOutstanding() &&
-      // …and the same for an ask answer the user actually gave that has not
-      // reached the agent yet (#486). Restarting would destroy it silently.
-      !AskAnswers.hasOutstanding() &&
-      !QueueMonitor.isBusy(),
+    allIdle: () => workBlocker() === undefined,
     // #1963 — transport gate is applyAllowed, not allIdle. Idle is in-flight
     // work; this is "would a restart rotate the phone's tunnel hostname?"
     // Checking still runs; APPLY (disk + restart, and the panel pack) does not.
@@ -7559,7 +7578,33 @@ export async function runPanelOrchestrator(): Promise<void> {
     announce: (text) => void bridge.push({ type: "say", text }),
     teardown: teardownCore,
   });
-  selfRestarter.start();
+  if (stopAdmission) {
+    // A detached self-replacement would no longer own the controller's pipes.
+    // The external application owns updates and subsequent launches.
+    selfRestarter.stop();
+    serveStopControl({
+      admission: stopAdmission,
+      blockers: () => {
+        const reasons: string[] = [];
+        if (shuttingDown || teardownOnce) reasons.push("already_stopping");
+        const busy = workBlocker();
+        if (busy) reasons.push(busy);
+        if (bridge.hasPendingWorkForStop()) reasons.push("panel_work_pending");
+        if (machineRetargetInFlight || secureBridgeSetup) reasons.push("target_changing");
+        return reasons;
+      },
+      targetGeneration: getComfyuiTargetGeneration,
+      queue: getQueueVerified,
+      observeChildren: process.platform === "win32" ? observeWindowsChildren : undefined,
+      teardown: async () => {
+        teardownOnce ??= teardownCore();
+        await teardownOnce;
+        if (cleanupFailed) throw new Error("An owned connection did not close cleanly");
+      },
+    }, lockPort);
+  } else {
+    selfRestarter.start();
+  }
   // Now that shutdown exists, route self-exit through it (clean teardown: stop
   // agents, drop the lockfile, close the bridge) so the freed port + bridge-death
   // let the pack respawn a clean orchestrator.

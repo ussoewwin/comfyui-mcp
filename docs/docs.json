@@ -64,6 +64,8 @@
                   "concepts",
                   "plugin",
                   "panel",
+                  "orchestrator-stop",
+                  "panel-observer",
                   "apps",
                   "mobile",
                   "third-party-hosts",

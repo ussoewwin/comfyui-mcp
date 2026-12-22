@@ -81,6 +81,20 @@ Business logic lives in `src/services/<name>.ts`. The matching
   question unanswered. `list_packs` `action:"generate_skill"` emits this section
   automatically.
 
+### Panel controls
+
+For every new control, expose a serializable state change that the agent and
+the UI can both make. Render the UI from that state. Document the input that
+owns it and how to detect a rejected or transformed write. Test reopening a
+saved workflow and inspect the compiled prompt for execution inputs.
+
+For a direct scalar widget, `panel_set_widget` accepts
+`verify_serialization: true` on the initial edit. This opt-in runs extension
+serialization hooks. Check `set.serialization.workflow` and
+`set.serialization.prompt` separately from the live readback. A previous value
+can expose private state. A different value may be a deliberate transformation.
+Treat a missing report as unverified and avoid replaying a mutation to check it.
+
 ## Adding a new MCP tool
 
 Use `src/tools/registry-search.ts` and `src/tools/process-control.ts` as canonical examples.
@@ -165,18 +179,22 @@ Open a GitHub issue first for large or potentially breaking changes so we can al
 
 Prepare a stable release on a fresh branch from `origin/main` with the full history
 and tags available. Only the release PR edits the shared changelog. Choose the bump
-for the batch and let the npm version hook generate the section.
+for the batch and let the npm version hook generate the section. The hook also
+updates the Claude Code plugin and marketplace versions on stable releases.
+Claude Code caches the plugin by version, so a stale manifest can leave users
+on an older copy even after they request an update.
 
 ```bash
 git fetch origin main --tags
 git switch -c release/next origin/main
 npm version patch --no-git-tag-version  # use minor or major when appropriate
-git diff HEAD -- package.json package-lock.json CHANGELOG.md
+git diff HEAD -- package.json package-lock.json CHANGELOG.md \
+  plugin/.claude-plugin/plugin.json .claude-plugin/marketplace.json
 node scripts/check-changelog.mjs
 ```
 
 Review the notes for clarity, keep the PR numbers, and run the build and tests.
-Commit the version files and changelog together and open a `chore(release): X.Y.Z`
+Commit both manifests, the npm version files and the changelog together. Open a `chore(release): X.Y.Z`
 PR. If more work merges before the release, update the branch and check that every
 PR since the previous tag is covered. Merge after CI passes on the final revision.
 

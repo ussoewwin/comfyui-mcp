@@ -1,6 +1,6 @@
 {
   "name": "comfyui-mcp",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "mcpName": "io.github.artokun/comfyui-mcp",
   "description": "Local-first, agent-native control plane for ComfyUI — MCP server + autonomous sidebar agent that drives your live graph in natural language on ANY LLM: Claude/ChatGPT/Gemini on your subscription (no API key), free local models via Ollama (fully offline), or any hosted model via an OpenAI-compatible endpoint (DeepSeek, GLM, MiMo, OpenRouter). Generate images, video & audio, author and run workflows, manage models and custom nodes; a compact tool-router mode keeps even 4B models effective, and a built-in LLM Arena benchmarks them on real ComfyUI tasks. Also a Claude Code plugin with skills, slash commands, and installer packs. Local, LAN, VPS, or Comfy Cloud.",
   "homepage": "https://comfyui-mcp.artokun.io/docs",
@@ -50,7 +50,7 @@
     "release:major": "npm version major && git push --follow-tags",
     "release:beta": "npm version prerelease --preid beta && git push --follow-tags",
     "changelog": "node scripts/gen-changelog.mjs",
-    "version": "node scripts/gen-changelog.mjs --from-pkg && git add CHANGELOG.md",
+    "version": "node scripts/gen-changelog.mjs --from-pkg && node scripts/sync-plugin-version.mjs && git add CHANGELOG.md",
     "prepare": "tsc",
     "i18n:build": "node scripts/i18n-build-en.mjs",
     "i18n:check": "node scripts/i18n-check.mjs",
@@ -63,6 +63,7 @@
     "check:blog-structure": "node scripts/check-blog-structure.mjs"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "1.4.0",
     "@modelcontextprotocol/sdk": "~1.32.3",
     "@stable-canvas/comfyui-client": "^1.5.9",
     "better-sqlite3": "^13.2.0",
@@ -77,7 +78,7 @@
     "@ai-sdk/anthropic": "^4.0.125",
     "@ai-sdk/google": "^4.0.145",
     "@ai-sdk/openai": "^4.0.140",
-    "@anthropic-ai/claude-agent-sdk": "^0.3.352",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.354",
     "@aws-sdk/client-s3": "^3.1193.0",
     "@azure/storage-blob": "^12.34.0",
     "@openai/codex": "0.179.0",

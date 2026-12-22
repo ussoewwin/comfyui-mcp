@@ -365,6 +365,23 @@ describe("panel image relay orchestrator poll", () => {
     expect(readdirSync(dir).some((name) => name === requestFile(dir, id))).toBe(false);
   });
 
+  it("accepts a graph identity on a fetched image without forwarding it to the file client", async () => {
+    const dir = tempChannel();
+    const id = "request-graph-identity-2298";
+    writeFileSync(requestFile(dir, id), JSON.stringify(request(id)));
+    const image = { ok: true, base64: "AQID", mimeType: "image/png", bytes: 3 };
+    const viewing = { scope: "subgraph", title: "Inner", owner_node_id: 7, graph_identity: "graph:node-7" };
+    await processPanelImageRequests({
+      dir,
+      resolvePanelAgentKey: () => "orchestrator::claude",
+      resolvePanelTab: () => "panel-tab",
+      bridge: { canReach: () => true, send: async () => ({ ...image, viewing }) },
+    });
+    const response = readResponse(dir, id);
+    expect(response).toMatchObject(image);
+    expect(response).not.toHaveProperty("viewing");
+  });
+
   it("fails closed for missing or ambiguous live panel routing", async () => {
     for (const failure of ["NO_LIVE_PANEL", "AMBIGUOUS_REQUESTER"] as const) {
       const dir = tempChannel();
@@ -445,6 +462,9 @@ describe("panel image relay orchestrator poll", () => {
     const dir = tempChannel();
     const id = "deadline-race-123456";
     const createdAt = Date.now();
+    // Directory scans can consume a real 50 ms budget before the bridge is
+    // reached. Account for work on both sides of the send independently.
+    const now = vi.spyOn(Date, "now").mockReturnValue(createdAt + 15);
     writeFileSync(requestFile(dir, id), JSON.stringify(request(id, {
       createdAt,
       deadlineAt: createdAt + 50,
@@ -458,13 +478,12 @@ describe("panel image relay orchestrator poll", () => {
         canReach: () => true,
         send: async (_command, options) => {
           timeoutMs = options.timeoutMs;
-          await new Promise((resolve) => setTimeout(resolve, 75));
+          now.mockReturnValue(createdAt + 75);
           return { ok: true, base64: "AQID", mimeType: "image/png", bytes: 3 };
         },
       },
     });
-    expect(timeoutMs).toBeGreaterThan(0);
-    expect(timeoutMs).toBeLessThanOrEqual(50);
+    expect(timeoutMs).toBe(35);
     expect(readResponse(dir, id)).toMatchObject({ ok: false, error: "TIMEOUT" });
   });
 
@@ -583,6 +602,44 @@ describe("authenticated loopback panel image relay", () => {
         bytes: 3,
       });
       expect(send).toHaveBeenCalledOnce();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("relays a temp PreviewImage with the panel's viewing field and rejects malformed extras", async () => {
+    const pixels = { base64: "AQID", mimeType: "image/png", bytes: 3 };
+    const viewing = { scope: "root", workflow_uuid: "workflow-live-2298", graph_identity: "graph:live-2298" };
+    let reply: Record<string, unknown> = { ok: true, ...pixels, viewing };
+    const send = vi.fn(async () => reply);
+    const server = await startPanelImageRelayServer({
+      resolvePanelAgent: (value) => verifyPanelImageRelayCapability(SECRET, value)
+        ? { agentKey: "orchestrator::claude", secret: SECRET } : undefined,
+      resolvePanelTab: () => "panel-tab",
+      resolveCurrentTarget: () => ({ url: TARGET_URL, generation: TARGET_GENERATION }),
+      resolvePanelTarget: () => ({ url: TARGET_URL, generation: TARGET_GENERATION }),
+      bridge: { canReach: () => true, send },
+    });
+    try {
+      process.env.COMFYUI_MCP_RELAY_SECRET = SECRET;
+      process.env.COMFYUI_MCP_RELAY_URL = server.endpointUrl;
+      const fetchPreview = () => requestPanelImage("ComfyUI_temp_00001_.png", "temp", "");
+      await expect(fetchPreview()).resolves.toEqual(pixels);
+      expect(send).toHaveBeenCalledWith(
+        { cmd: "fetch_image", filename: "ComfyUI_temp_00001_.png", type: "temp", subfolder: "" },
+        expect.objectContaining({ tabId: "panel-tab" }),
+      );
+      for (const extra of [
+        { viewing: null },
+        { viewing: { ...viewing, graph_identity: 17 } },
+        { viewing: { ...viewing, extra: "unexpected" } },
+        { viewing: { ...viewing, scope: "unknown" } },
+        { viewing, other: true },
+        { viewing, bytes: 2 },
+      ]) {
+        reply = { ok: true, ...pixels, ...extra };
+        await expect(fetchPreview()).rejects.toMatchObject({ code: "MALFORMED_REPLY" });
+      }
     } finally {
       await server.close();
     }
