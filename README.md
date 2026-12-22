@@ -958,3 +958,5 @@ MIT. See [LICENSE](./LICENSE) for details.
 ## Changelog
 
 See [CHANGELOG.md](./CHANGELOG.md) for the full, structured release history.
+
+Fork-specific changes are tracked separately in [Forked change.log.md](./Forked%20change.log.md).
