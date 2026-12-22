@@ -29,6 +29,7 @@ import {
   resolveEffectiveComfyUIBase,
   resolveLiveServerRoot,
 } from "./workspace-env.js";
+import { destinationStagingFor } from "./download-staging.js";
 import { installModelViaManager } from "./node-management.js";
 import { ModelError, ValidationError, unreachableHostMessage } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
@@ -2556,8 +2557,11 @@ export async function verifyLandedModel(
           unverifiableDestinationRemedy(),
       };
     }
+    // A missing category listing does not invalidate the server's own
+    // models directory. Keep these two pieces of evidence separate (#2900).
     return {
       verifiedPath,
+      verifiedAgainstRoot: destinationIsLiveAuthoritative ? membership.liveRoot : undefined,
       liveVisible: "unknown",
       note:
         category.toLowerCase() === "unet"
@@ -3772,6 +3776,27 @@ export function localDownloadCacheIdentity(
   };
 }
 
+/** Re-evaluate the current target and volume before promising or starting a
+ * destination-side resume. Never derive a write location from persisted paths. */
+export async function localRecoveryIdentity(
+  url: string,
+  proof: PersistedPartialIdentity,
+  subfolder?: string,
+  filename?: string,
+): Promise<LocalDownloadCacheIdentity> {
+  const current = localDownloadCacheIdentity(url);
+  if (!proof.destination_staging) return current;
+  if (!subfolder) throw new Error("Missing model destination for resume");
+  const target = await resolveDownloadTarget(current.rewrittenUrl, subfolder, filename);
+  const partialPath = await destinationStagingFor({
+    cacheKey: current.partialIdentity.cache_key,
+    cachePath: current.cachePath,
+    partialPath: current.partialPath,
+  }, target.targetPath);
+  if (!partialPath) throw new Error("The download staging volume changed");
+  return { ...current, partialPath };
+}
+
 /**
  * #1567 (item 3) — the resumable `.partial` a LOCAL writer for `url` would pick up
  * if the download were re-issued RIGHT NOW, or null when none is found.
@@ -4619,6 +4644,9 @@ export async function downloadModel(
   const routeToManager =
     dispatchToManager ?? (await shouldDispatchDownloadToManager());
   if (routeToManager) {
+    if (auth?.type === "bearer" && auth.source === "civitai-oauth") {
+      throw new ModelError("A local Civitai sign-in cannot authenticate a server-side download.");
+    }
     // Thread the PRE-rewrite HF identity so the flip probe's credential derivation keeps the
     // HF token flowing to an HF_ENDPOINT mirror (matches the local path below).
     // The route explanation lives INSIDE the dispatch (see downloadModelViaManagerRemote),
@@ -4725,10 +4753,10 @@ export async function downloadModel(
   onTrayId?.(progressId);
   // Publish the exact cache identity selected above. Status/restart recovery must
   // inspect this path, not approximate it from the persisted original URL.
-  onStagedPartialPath?.(localIdentity.partialPath);
 
   try {
     await downloadWithCache({
+      onStagedPartialPath,
       url: localIdentity.requestUrl,
       headers: localIdentity.headers,
       targetPath,
@@ -4742,7 +4770,7 @@ export async function downloadModel(
       // #1635 — the failure hint must know a per-request override authenticated
       // this request, so a CivitAI 401 indicts THAT credential instead of
       // claiming no CIVITAI_API_TOKEN is configured.
-      callerAuth: auth !== undefined,
+      callerAuth: auth?.type === "bearer" && auth.source ? auth.source : auth !== undefined,
     });
   } catch (err) {
     // On a user cancel (#515) the transfer was aborted, not a real failure — do NOT

@@ -45,12 +45,22 @@ files) and run from a ComfyUI root (the folder containing `custom_nodes/` and
 `models/`). They are derived entirely from `manifest.yaml` + `pack.yaml` — edit
 those, never the generated files.
 
+Model downloads go into a temporary file next to the destination. Both installers
+stop on HTTP errors, incomplete transfers or a file below the category's minimum
+size. A retry skips previously installed models that meet the size check. If an
+older installer saved a small error page in place of a model, inspect the file
+and move it aside before retrying. The installer preserves existing files.
+The size check alone cannot verify a file's hash.
+
 ## Adding a pack
 
 1. Create `packs/<name>/` with `pack.yaml`, `manifest.yaml`, and `workflow.json`.
-2. Get the URLs/nodes right — the upstream author's `.bat`/`.sh` is the ground
-   truth for exact download URLs → target folders.
-3. Run `npm run packs:gen`.
+2. Use public model URLs and match each `local_path` to the workflow's loader.
+   When replacing a mirror, compare the source SHA-256 and size, preserve the
+   local filenames and pin the verified revision. Two repositories can offer
+   different weights under the same filename.
+3. Run `npm run packs:gen`, then `npm run packs:check-urls -- packs/<name>`
+   to check reachability and file sizes without downloading the full models.
 4. (Optional) Pair the pack with a `plugin/skills/<name>/SKILL.md` so agents know
    how to drive it. The skill must end with a `## Sources` section labeling
    **Official** vs **Empirical** prompting/wiring guidance (see CONTRIBUTING).

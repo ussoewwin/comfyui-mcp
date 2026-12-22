@@ -1,12 +1,21 @@
 import { createHash, randomBytes } from "node:crypto";
+import {
+  CACHE_HASH_CHARS as HASH_CHARS,
+  cacheEvictionCandidate,
+  isCachePayload,
+  recordCacheFill,
+} from "./download-cache-entry.js";
+import { cacheFootprintNote } from "./download-cache-footprint.js";
 import { createWriteStream, constants as fsConstants } from "node:fs";
 import {
   copyFile,
   link,
+  lstat,
   mkdir,
   open,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   stat,
@@ -14,7 +23,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { normalizeInstallPathEnv } from "../utils/install-path-env.js";
+import { configuredCacheDir, destinationStagingFor, prepareDestinationStaging } from "./download-staging.js";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -56,7 +65,6 @@ import {
 } from "./download-proxy.js";
 
 const DEFAULT_CACHE_DIR = join(homedir(), ".comfyui-mcp", "cache");
-const HASH_CHARS = 32;
 const MAX_HTTP_REDIRECTS = 5;
 const inflight = new Map<string, Promise<string>>();
 
@@ -1087,6 +1095,8 @@ export interface ProgressMeta {
 }
 
 export interface DownloadCacheOptions {
+  /** Exact path selected by the physical writer, including destination-volume staging. */
+  onStagedPartialPath?: (partialPath: string) => void;
   url: string;
   headers: Record<string, string>;
   targetPath: string;
@@ -1115,7 +1125,7 @@ export interface DownloadCacheOptions {
    *  never claim "no CIVITAI_API_TOKEN is configured". Not derivable from
    *  `headers`: query auth rides in the URL, and header presence can't
    *  distinguish an override from the config token. */
-  callerAuth?: boolean;
+  callerAuth?: boolean | "civitai-oauth";
   /** Reports the effective download network route as soon as a physical request starts. */
   onRoute?: (route: DownloadRoute) => void;
 }
@@ -1138,10 +1148,7 @@ function cacheDir(): string {
   // also stripped and the malformed value is REPORTED once at ingestion. It is
   // non-destructive by construction: a directory that genuinely ends in a space
   // is left alone, and no filesystem probe happens when nothing would change.
-  const configured = normalizeInstallPathEnv(process.env.COMFYUI_DOWNLOAD_CACHE_DIR, {
-    varName: "COMFYUI_DOWNLOAD_CACHE_DIR",
-  }).path;
-  return resolve(configured || DEFAULT_CACHE_DIR);
+  return resolve(configuredCacheDir() || DEFAULT_CACHE_DIR);
 }
 
 /** #1526 — expose the env-derived cache root so its normalization is testable
@@ -1156,6 +1163,11 @@ function cacheSizeLimitBytes(): number {
   const raw = Number(process.env.COMFYUI_LRU_CACHE_SIZE_GB ?? "0");
   if (!Number.isFinite(raw) || raw <= 0) return 0;
   return raw * 1024 * 1024 * 1024;
+}
+
+/** #1477 — use the writer's exact directory and eviction configuration. */
+export function downloadCacheStatusNote(): Promise<string> {
+  return cacheFootprintNote(cacheDir(), !!configuredCacheDir(), cacheSizeLimitBytes());
 }
 
 /** Representation-affecting request headers, folded into the cache identity so a
@@ -1606,7 +1618,7 @@ async function streamUrlToFile(
   /** A per-request `auth` override authenticated this request (#1635) — threaded
    *  to the CivitAI failure hint so it never blames a missing configured token
    *  for a request that carried the caller's own credential. */
-  callerAuth = false,
+  callerAuth: DownloadCacheOptions["callerAuth"] = false,
   /** Download-only fetch route. Defaults to the proxy-aware dispatcher wrapper. */
   fetchImpl: DownloadFetch = downloadFetch,
 ): Promise<string> {
@@ -1933,8 +1945,18 @@ async function streamUrlToFile(
 
     let nextUrl: string;
     try {
-      nextUrl = new URL(location, currentUrl).toString();
+      const target = new URL(location, currentUrl);
+      if (callerAuth === "civitai-oauth") {
+        const host = target.hostname;
+        if (target.protocol !== "https:" || target.username || target.password || target.port ||
+            !(isCivitaiHost(host) || /(^|\.)backblazeb2\.com$/.test(host) ||
+              /^civitai-delivery-worker-prod\.[a-z0-9-]+\.r2\.cloudflarestorage\.com$/.test(host))) {
+          throw new Error();
+        }
+      }
+      nextUrl = target.toString();
     } catch {
+      if (callerAuth === "civitai-oauth") throw new ModelError("Civitai returned an invalid storage redirect.");
       throw new ModelError(
         `Download failed: the model host returned a ${res.status} redirect to an invalid ` +
           `Location ("${location}"). The redirect chain can't be followed — retry, or set ` +
@@ -1955,8 +1977,10 @@ async function streamUrlToFile(
     // the CDN, so HF Xet resumes always fell back to a full re-download (#467).
     const sameOrigin = new URL(nextUrl).origin === new URL(currentUrl).origin;
     currentUrl = nextUrl;
-    if (!sameOrigin) {
-      crossOriginRedirect = true;
+    if (!sameOrigin || callerAuth === "civitai-oauth") {
+      // A downloader grant is scoped to the original model endpoint. Even
+      // a same-origin redirect cannot carry the bearer to another route.
+      crossOriginRedirect ||= !sameOrigin;
       const preserved: Record<string, string> = {};
       if (currentHeaders.Range) preserved.Range = currentHeaders.Range;
       if (currentHeaders["If-Range"]) preserved["If-Range"] = currentHeaders["If-Range"];
@@ -1969,6 +1993,12 @@ async function streamUrlToFile(
     // with a body explaining itself and we threw it away, so a missing-token
     // failure and a wrong-URL failure were the same sentence. Read a bounded,
     // scrubbed slice of it: it is the only thing that distinguishes them.
+    if (callerAuth === "civitai-oauth") {
+      await res.body?.cancel().catch(() => {});
+      const hint = res.status === 401 || res.status === 403
+        ? " Check access to this model and run comfyui-mcp civitai status." : "";
+      throw new ModelError(`Civitai download failed (HTTP ${res.status}).${hint}`, { status: res.status });
+    }
     const body = await readErrorBody(res, currentUrl);
     const hint = downloadFailureHint({
       status: res.status,
@@ -2660,6 +2690,7 @@ async function streamUrlToFile(
 }
 
 async function downloadIntoCache(
+  identity: DownloadCacheIdentity,
   url: string,
   headers: Record<string, string>,
   logUrl?: string,
@@ -2669,17 +2700,17 @@ async function downloadIntoCache(
   modelExt = "",
   signal?: AbortSignal,
   /** See DownloadCacheOptions.callerAuth (#1635). */
-  callerAuth = false,
+  callerAuth: DownloadCacheOptions["callerAuth"] = false,
   /** Download-only fetch route. */
   fetchImpl: DownloadFetch = downloadFetch,
+  destination?: Pick<DownloadCacheOptions, "targetPath" | "onLanded"> & { partialPath: string },
 ): Promise<string> {
   // Representation-aware identity (#467): a same-URL download with different HTTP
   // auth headers OR different cloud (S3/Azure) credentials gets its OWN cache file,
   // partial and in-flight slot — never coalesced onto another caller's stream.
-  const identity = downloadCacheIdentity(url, headers, storageAuth);
   const target = identity.cachePath;
-  const partial = stagedPartialPathForTarget(target);
-  const key = target;
+  const partial = destination?.partialPath ?? identity.partialPath;
+  const key = destination ? partial : target;
 
   const existing = inflight.get(key);
   // A job COALESCING onto an in-flight physical download gets no resume decision
@@ -2701,7 +2732,14 @@ async function downloadIntoCache(
   // The deliberate trade-off is prompt stream-abort for the common SOLE-caller case at
   // the cost of a rare redundant re-download when a shared owner is cancelled; no caller
   // can ever false-complete or be corrupted by another's cancel.
-  if (existing) return existing;
+  if (existing) {
+    const landed = await existing;
+    if (destination) {
+      if (signal?.aborted) throw new DOMException("The download was cancelled.", "AbortError");
+      destination.onLanded?.(landed);
+    }
+    return landed;
+  }
 
   // `inflight` deduplicates callers in THIS process. The atomic staged claim is
   // the cross-process gate: a second session must refuse before it can observe,
@@ -2710,28 +2748,31 @@ async function downloadIntoCache(
   // before either one reaches the filesystem.
   let stagedLock: StagedWriterLock | undefined;
   const promise = (async () => {
-    await downloadCacheFs.mkdir(cacheDir(), { recursive: true });
+    if (destination) await prepareDestinationStaging(partial);
+    else await downloadCacheFs.mkdir(dirname(target), { recursive: true });
     stagedLock = await acquireStagedWriterLock(partial, logUrl ?? redactUrlForLogs(url));
-    try {
-      const info = await downloadCacheFs.stat(target);
-      if (info.isFile()) {
-        // #343 edge: never serve a 0-byte cache entry as a hit. One could exist
-        // from an interrupted rename, an older build without the size gate, or
-        // external tampering — treat it as a miss and re-download rather than
-        // materializing an empty file that reports success.
-        if (info.size === 0) {
-          await downloadCacheFs.rm(target, { force: true }).catch(() => undefined);
-          // Drop its stale Content-Type sidecar too — it now describes nothing.
-          await downloadCacheFs.rm(cacheCtSidecar(target), { force: true }).catch(() => undefined);
-        } else {
-          await touch(target);
-          // Cache hit ⇒ no resume/discard this attempt; onResume is never called,
-          // so the job's resume field stays empty (nothing to surface).
-          return target;
+    if (!destination) {
+      try {
+        const info = await downloadCacheFs.stat(target);
+        if (info.isFile()) {
+          // #343 edge: never serve a 0-byte cache entry as a hit. One could exist
+          // from an interrupted rename, an older build without the size gate, or
+          // external tampering — treat it as a miss and re-download rather than
+          // materializing an empty file that reports success.
+          if (info.size === 0) {
+            await downloadCacheFs.rm(target, { force: true }).catch(() => undefined);
+            // Drop its stale Content-Type sidecar too — it now describes nothing.
+            await downloadCacheFs.rm(cacheCtSidecar(target), { force: true }).catch(() => undefined);
+          } else {
+            await touch(target);
+            // Cache hit ⇒ no resume/discard this attempt; onResume is never called,
+            // so the job's resume field stays empty (nothing to surface).
+            return target;
+          }
         }
+      } catch {
+        // Cache miss.
       }
-    } catch {
-      // Cache miss.
     }
 
     // Deterministic .partial filename so a crashed/interrupted download
@@ -3174,11 +3215,32 @@ async function downloadIntoCache(
           callerAuth,
           fetchImpl,
         );
+        if (destination) {
+          // The writer has already validated the complete body against the
+          // destination extension. Keep the staged lock through the commit.
+          if (signal?.aborted) throw new DOMException("The download was cancelled.", "AbortError");
+          await renameTempOverDestination(partial, destination.targetPath, destination.onLanded, signal);
+          await safeRm(rejectedMarker);
+          return destination.targetPath;
+        }
+        const fill = cacheSizeLimitBytes() > 0 && configuredCacheDir()
+          // unknown-ok: no proven writer identity means no permission to evict.
+          ? await lstat(partial, { bigint: true }).catch(() => undefined)
+          : undefined;
         await downloadCacheFs.rename(partial, target);
         await touch(target);
         // Persist the response Content-Type beside the cache file so a later cache-HIT /
         // coalesced caller re-validates with it (#473 reuse gap).
         await writeCacheContentType(target, contentType);
+        if (fill) {
+          try {
+            await recordCacheFill(target, fill);
+          } catch (err) {
+            logger.warn("Could not mark a new cache entry for optional eviction", {
+              code: (err as NodeJS.ErrnoException)?.code,
+            });
+          }
+        }
         // Clean any stale poison marker now that a CLEAN payload finalized under this
         // key — the partial is gone (renamed) and the bytes passed validation.
         await safeRm(rejectedMarker);
@@ -3494,36 +3556,45 @@ async function materializeCacheFile(
   }
 }
 
-async function evictLruIfNeeded(): Promise<void> {
+async function evictLruIfNeeded(installedPath: string): Promise<void> {
   const limit = cacheSizeLimitBytes();
   if (limit <= 0) return;
 
   const dir = cacheDir();
+  const custom = !!configuredCacheDir();
+  const installed = await realpath(installedPath);
   const entries = await downloadCacheFs.readdir(dir, { withFileTypes: true });
-  const files = await Promise.all(
-    entries
-      .filter((entry) => entry.isFile() && !entry.name.startsWith("."))
-      .map(async (entry) => {
-        const path = join(dir, entry.name);
-        const info = await downloadCacheFs.stat(path);
-        return {
-          path,
-          size: info.size,
-          time: Math.max(info.atimeMs, info.mtimeMs),
-        };
-      }),
-  );
+  const files = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !isCachePayload(entry.name)) continue;
+    const file = await cacheEvictionCandidate(join(dir, entry.name), custom);
+    if (file) files.push(file);
+  }
 
   let total = files.reduce((sum, file) => sum + file.size, 0);
   if (total <= limit) return;
-
   files.sort((a, b) => a.time - b.time);
   for (const file of files) {
-    await downloadCacheFs.rm(file.path, { force: true });
-    // Evict the Content-Type sidecar with its cache file so it can't outlive it.
-    await downloadCacheFs.rm(cacheCtSidecar(file.path), { force: true }).catch(() => undefined);
-    total -= file.size;
     if (total <= limit) break;
+    // Skip an active writer. Claim and re-check the observed file before
+    // deletion, including the special cache === install destination case.
+    if (inflight.has(file.path)) continue;
+    const claim = await acquireStagedWriterLock(stagedPartialPathForTarget(file.path), "cache eviction")
+      // unknown-ok: a busy or unprovable claim both prohibit deleting this candidate.
+      .catch(() => undefined);
+    if (!claim) continue;
+    try {
+      const current = await cacheEvictionCandidate(file.path, custom);
+      if (!current || current.info.dev !== file.info.dev || current.info.ino !== file.info.ino ||
+          current.info.ctimeNs !== file.info.ctimeNs || current.time !== file.time ||
+          (await realpath(file.path)) === installed) continue;
+      await downloadCacheFs.rm(file.path, { force: true });
+      await safeRm(cacheCtSidecar(file.path));
+      if (file.marker) await safeRm(file.marker);
+      total -= file.size;
+    } finally {
+      await claim.release();
+    }
   }
 }
 
@@ -3575,7 +3646,7 @@ export async function downloadUrlToFile(
    *  fire the #1701 completion before dest exists (#470/#547/#1701). */
   deferErrorRow = false,
   /** See DownloadCacheOptions.callerAuth (#1635). */
-  callerAuth = false,
+  callerAuth: DownloadCacheOptions["callerAuth"] = false,
   /** Download-only fetch route. */
   fetchImpl: DownloadFetch = downloadFetch,
 ): Promise<void> {
@@ -3613,24 +3684,33 @@ export async function downloadWithCache(
   // body is checked against what the destination IS (a `.safetensors` etc.).
   const modelExt = extname(options.targetPath);
   const fetchImpl = createDownloadFetch(options.onRoute);
+  const cache = downloadCacheIdentity(options.url, options.headers, options.storageAuth);
+  if (options.signal?.aborted) throw new DOMException("The download was cancelled.", "AbortError");
+  const local = await destinationStagingFor(cache, options.targetPath);
+  options.onStagedPartialPath?.(local ?? cache.partialPath);
+  const transfer = () => downloadIntoCache(
+    cache,
+    options.url,
+    options.headers,
+    logUrl,
+    options.storageAuth,
+    options.progress,
+    options.onResume,
+    modelExt,
+    options.signal,
+    options.callerAuth,
+    fetchImpl,
+    local ? { partialPath: local, targetPath: options.targetPath, onLanded: options.onLanded } : undefined,
+  );
+  if (local) {
+    // This is already the destination-volume writer. A cache fallback here
+    // would replay a failed or cancelled transfer and abandon its partial.
+    await transfer();
+    await reportProgressDoneIfLanded(options.progress, options.targetPath);
+    return { targetPath: options.targetPath, usedCache: false };
+  }
   try {
-    const cachePath = await downloadIntoCache(
-      options.url,
-      options.headers,
-      logUrl,
-      options.storageAuth,
-      options.progress,
-      options.onResume,
-      modelExt,
-      options.signal,
-      options.callerAuth,
-      fetchImpl,
-    );
-    // CANCEL GUARD (#515): a COALESCED caller (or a CACHE HIT) reaches here without
-    // ever streaming — it awaited another job's shared physical download. If THIS
-    // caller was cancelled meanwhile, it must NOT materialize its destination: bail
-    // BEFORE validation/materialization so a cancelled download never lands a completed
-    // file at its models path (which we'd then misreport as "cancelled, partial left").
+    const cachePath = await transfer();
     if (options.signal?.aborted) throw new DOMException("The download was cancelled.", "AbortError");
     // Validate the CACHE FILE itself before materializing it to this destination —
     // this is the authoritative per-caller gate (#473). It covers four cases the
@@ -3686,7 +3766,13 @@ export async function downloadWithCache(
     // Dest exists (onLanded already committed the job). This is the first honest
     // "done" — downloadModel emits another after its own dest stat, which is fine.
     await reportProgressDoneIfLanded(options.progress, options.targetPath);
-    await evictLruIfNeeded();
+    // The installation is committed. Never treat a failed housekeeping
+    // scan as a cache miss and replay the entire network transfer.
+    await evictLruIfNeeded(options.targetPath).catch((err) => {
+      logger.warn("Could not enforce the optional download cache limit", {
+        code: (err as NodeJS.ErrnoException)?.code,
+      });
+    });
     return {
       targetPath: options.targetPath,
       usedCache: true,

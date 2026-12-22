@@ -125,7 +125,7 @@ import {
 } from "./panel-screenshot-persist.js";
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { parse as parseYaml } from "yaml";
-import type { McpSdkServerConfigWithInstance } from "@anthropic-ai/claude-agent-sdk";
+import type { PanelSdkServer } from "./claude-panel-recovery.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type {
   UiBridge,
@@ -138,6 +138,7 @@ import {
   panelVersionForCapability,
   requiredPanelVersion,
   SEMVER_RE,
+  STAMP_FOLLOWING_GRAPH_READS,
   LATE_ASK_TTL_MS,
   tabIncarnationSlot,
   SHOW_MEDIA_KIND_MIN_PANEL_VERSION,
@@ -407,6 +408,7 @@ import {
   BRIDGE_DEFAULT_TIMEOUT_MS,
   BRIDGE_READ_DEFAULT_TIMEOUT_MS,
   dispatchOutcomeOf,
+  exactFrameKey,
   GRAPH_CMD_EFFECT,
   isCapabilityRefusal,
   isPanelCmdUnsupportedError,
@@ -1607,39 +1609,28 @@ function isGraphReadSettleCmd(cmd: Record<string, unknown>): boolean {
   return typeof cmd.cmd === "string" && GRAPH_READ_SETTLE_CMDS.has(cmd.cmd);
 }
 
-function sameMutationScalar(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (a == null || b == null) return a == null && b == null;
-  return String(a) === String(b);
-}
-
 /**
- * Semantic identity of a delivered mutation vs a retry, ignoring bridge-owned
- * stamps (`rid`, `retry_of`, `timeout_ms`, `workflow_uuid`) and write-fence
- * witnesses that a later probe may reconstruct (`expected_*`).
+ * Compare every caller-controlled argument. The bridge verifies the receiver
+ * and stamp separately. A widget probe can rebuild the write witnesses, but
+ * expected_value and defer_until_idle are part of the user's request.
  */
 function mutationIdentityMatches(
   retryCmd: Record<string, unknown>,
   delivered: Record<string, unknown>,
 ): boolean {
-  if (retryCmd.cmd !== delivered.cmd) return false;
-  if (retryCmd.cmd === "graph_set_widget") {
-    return (
-      sameMutationScalar(retryCmd.node_id, delivered.node_id) &&
-      sameMutationScalar(retryCmd.widget, delivered.widget) &&
-      sameMutationScalar(retryCmd.value, delivered.value)
-    );
-  }
-  // #2955 — a run token names ONE run: a different batch or branch is a different
-  // run, and must never be answered from (or deduped onto) another run's receipt.
-  if (retryCmd.cmd === "graph_run") {
-    return (
-      sameMutationScalar(retryCmd.batch_count ?? 1, delivered.batch_count ?? 1) &&
-      sameMutationScalar(retryCmd.to_node_id, delivered.to_node_id)
-    );
-  }
-  if ("node_id" in delivered) return sameMutationScalar(retryCmd.node_id, delivered.node_id);
-  return true;
+  const key = (frame: Record<string, unknown>): string | undefined => {
+    const payload = { ...frame };
+    delete payload.workflow_uuid;
+    if (payload.cmd === "graph_set_widget") {
+      delete payload.expected_node_type;
+      delete payload.expected_node_identity;
+      delete payload.expected_scope;
+    }
+    if (payload.cmd === "graph_run") payload.batch_count ??= 1;
+    return exactFrameKey(payload);
+  };
+  const requested = key(retryCmd);
+  return requested !== undefined && requested === key(delivered);
 }
 
 /**
@@ -2425,6 +2416,8 @@ interface PanelReadyResult {
    *  true forever (codex #742 r2). Anything reporting a server as not-back must read this
    *  instead — it is the only field that says what the last observation actually saw. */
   lastStatus?: ProbeStatus;
+  /** A single refusal can be the only sample when the event loop stalls. */
+  previousStatus?: ProbeStatus;
 }
 
 /** True when a decoded /system_stats body has the recognizable ComfyUI shape (a
@@ -3832,7 +3825,7 @@ interface ObserveRecoveryOpts {
    * down) would be ignored as a first-healthy no-op. Carry the latch and the
    * elapsed clock; do not extend a budget that already certified.
    */
-  continueFrom?: Pick<PanelReadyResult, "sawDown" | "attempts" | "waited_ms" | "lastStatus">;
+  continueFrom?: Pick<PanelReadyResult, "sawDown" | "attempts" | "waited_ms" | "lastStatus" | "previousStatus">;
 }
 
 /**
@@ -3876,6 +3869,7 @@ async function observeRecovery(
   const currentDeadline = () => gate?.deadline ?? deadline;
   let sawDown = prior?.sawDown ?? false;
   let lastStatus: ProbeStatus | undefined = prior?.lastStatus;
+  let previousStatus: ProbeStatus | undefined = prior?.previousStatus;
   let attempts = prior?.attempts ?? 0;
   for (;;) {
     if (gate?.cancelled) break;
@@ -3907,6 +3901,7 @@ async function observeRecovery(
     // COUNTING gate: a sample contributes to the cycle only if taken at/after the post-write
     // dispatched instant (defensive — the observer also defers its first probe to dispatch).
     if (gate == null || sampleAt >= gate.dispatchedAt) {
+      previousStatus = lastStatus;
       lastStatus = status;
       if (status === "down") {
         sawDown = true;
@@ -3917,6 +3912,7 @@ async function observeRecovery(
           attempts,
           via: "observed-cycle",
           sawDown,
+          previousStatus,
           lastStatus,
         };
       }
@@ -3927,7 +3923,7 @@ async function observeRecovery(
     if (left <= 0) break;
     await sleep(Math.min(intervalMs, left));
   }
-  return { ready: false, waited_ms: Date.now() - start, attempts, sawDown, lastStatus };
+  return { ready: false, waited_ms: Date.now() - start, attempts, sawDown, previousStatus, lastStatus };
 }
 
 function startPostRestartTabWait(
@@ -6786,6 +6782,10 @@ const SAVE_TIMEOUT_OUTCOME_UNKNOWN =
  * is clean on the first list returns immediately.
  */
 const SAVE_TIMEOUT_SETTLE_GRACE_MS = 5_000;
+// With a dispatched rid and a receipt-capable panel, a 19s save can be
+// proved without a second POST. Keep the combined panel and polling budget
+// at 25s (13s in the panel, up to 12s here), backing off on slow saves.
+const SAVE_TIMEOUT_RECEIPT_GRACE_MS = 12_000;
 const SAVE_TIMEOUT_SETTLE_POLL_MS = 200;
 let saveTimeoutSettleGraceMsOverride: number | null = null;
 function saveTimeoutSettleGraceMs(): number {
@@ -6793,10 +6793,13 @@ function saveTimeoutSettleGraceMs(): number {
 }
 
 function saveAckAfterTimeout(list: Record<string, unknown> | null): ToolResult {
+  const flags = saveTimeoutFlagRecord(list);
+  const sameTab = flags && (flags === list?.active || identityVerdict(flags, list?.active) === true);
   return ok({
     saved: true,
     late_ack: true,
     acknowledged_after_timeout: true,
+    ...(sameTab && typeof flags.modified === "boolean" ? { unsaved_changes: flags.modified } : {}),
     active: list?.active,
   });
 }
@@ -6820,24 +6823,37 @@ async function settleWorkflowSaveTimeout(
   saveRid: string | undefined,
 ): Promise<ToolResult> {
   if (!isWorkflowSaveBudgetTimeout(res)) return res;
-  const deadline = Date.now() + saveTimeoutSettleGraceMs();
+  const started = Date.now();
+  let deadline = started + saveTimeoutSettleGraceMs();
+  let pollMs = SAVE_TIMEOUT_SETTLE_POLL_MS;
+  let receiptCapable = false;
   for (;;) {
     try {
-      const listRes = await ctx.call({ cmd: "workflow_list" }, 6000);
+      const remaining = Math.max(1, deadline - Date.now());
+      const listRes = await ctx.call({ cmd: "workflow_list" }, Math.min(6000, remaining));
       const list = parseToolResultJson(listRes);
+      if (Array.isArray(list?.late_save_receipts)) {
+        receiptCapable = true;
+        if (saveRid && saveTimeoutSettleGraceMsOverride === null) {
+          deadline = started + SAVE_TIMEOUT_RECEIPT_GRACE_MS;
+        }
+      }
       if (saveProbeMatchesLateReceipt(saveRid, list)) {
         return saveAckAfterTimeout(list);
       }
       // Older panel: no receipt field. Flags on the active row are the only probe.
-      if (!Array.isArray(list?.late_save_receipts) && saveLandedAfterTimeout(list)) {
+      if (!receiptCapable && saveLandedAfterTimeout(list)) {
         return saveAckAfterTimeout(list);
       }
     } catch {
       /* keep polling until the grace; the note below is the honest remainder */
     }
     const left = deadline - Date.now();
-    if (left <= 0) break;
-    await sleep(Math.max(1, Math.min(SAVE_TIMEOUT_SETTLE_POLL_MS, left)));
+    // Leave time for the last list to answer. Sending with a 1 ms
+    // deadline just as the window expires can trigger bridge recovery.
+    if (left <= 100) break;
+    await sleep(Math.min(pollMs, left - 100));
+    pollMs = Math.min(1000, pollMs * 2);
   }
   return appendToolResultText(res, SAVE_TIMEOUT_OUTCOME_UNKNOWN);
 }
@@ -9370,11 +9386,33 @@ function linkDrivenPromotedInnerWarning(res: ToolResult): boolean {
     parseLinkDrivenPromotedWriteWarning(payload.warning) != null;
 }
 
-function promotedHostAppliedNote(plan: PromotedWritePlan): string {
+function promotedHostAppliedNote(
+  plan: PromotedWritePlan,
+  payload: Record<string, unknown> | null,
+): string {
+  // The host controls the queued value. Its receipt cannot establish that the
+  // shared inner widget, its preview or its callback changed (panel #435).
+  const set = isPlainObject(payload?.set) ? payload.set : undefined;
+  const source = set?.promoted_from ?? payload?.promoted_from;
+  const instance = isPlainObject(source) && source.value_scope === "instance";
+  const mapping = `inner mapping node ${plan.inner.innerNodeId} "${plan.inner.widget}"`;
+  let scope = `The promoted ${mapping} is driven by this host at render time.`;
+  if (instance) {
+    scope = `This instance supplies the render value. The shared ${mapping} keeps its own value.`;
+    if (
+      plan.innerNodeType === "LoadImage" &&
+      plan.inner.widget === "image" &&
+      set?.value !== set?.inner_previous
+    ) {
+      scope +=
+        " The inner preview and MaskEditor can still open the old image. " +
+        "For masking, load the selected file in a standalone LoadImage, edit it there, " +
+        "then set the saved mask filename on this subgraph instance.";
+    }
+  }
   return (
     `\n\n(Applied on the enclosing subgraph node ${plan.outerNodeId} widget ` +
-    `"${plan.hostWidget}". The promoted inner mapping node ${plan.inner.innerNodeId} ` +
-    `"${plan.inner.widget}" is synchronized from that host rail.)`
+    `"${plan.hostWidget}". ${scope})`
   );
 }
 
@@ -9383,7 +9421,7 @@ function promotedHostAppliedNote(plan: PromotedWritePlan): string {
  * inner scope (#2500/#2533 host-first), matching the remapped-inner path. */
 function promotedHostWriteReceipt(res: ToolResult, plan: PromotedWritePlan): ToolResult {
   const payload = parseToolResultJson(res);
-  const note = promotedHostAppliedNote(plan);
+  const note = promotedHostAppliedNote(plan, payload);
   if (!payload) return appendToolResultText(res, note);
   const shaped = shapeParentAuthoritativePromotedWrite(payload, {
     nodeId: plan.outerNodeId,
@@ -18196,6 +18234,13 @@ export function makePanelToolCtx(
       if (isGraphReadSettleCmd(cmd)) {
         await awaitOutstandingMutationSettle(bridge, ctx.tabId);
       }
+      if (
+        typeof cmd.cmd === "string" &&
+        STAMP_FOLLOWING_GRAPH_READS.has(cmd.cmd) &&
+        stampTargetDisagrees(ctx) === true
+      ) {
+        await reconcileStaleReadTarget(ctx, timeoutMs);
+      }
       // The bridge owns the graph lane and re-resolves the live connection after
       // waiting. Pass the fence through so it runs at the actual socket dispatch,
       // not before that retarget window.
@@ -19422,12 +19467,55 @@ export function makePanelToolCtx(
 }
 
 /**
- * Resolve a workflow source for the strip/slice tools: an explicit `pack`,
- * `path`, or inline `graph` — or, when none is given, the LIVE CANVAS via the
- * panel's graph_serialize command. The canvas default exists because "flatten
- * what I have open" is the common ask, and requiring a save-to-disk round trip
- * first derailed real sessions (deleted placeholder files, 404 tabs).
+ * A followed read stamped with the tab's obsolete UUID makes the panel send a
+ * corrective hello just AFTER its reply. That can invalidate the scope probe of
+ * the very next edit. Confirm the existing turn's UUID on the same registration
+ * first. Only the tab advertisement can change here. A different live workflow,
+ * an unconfirmed list or a changed route leaves the normal read/write gates in
+ * charge. Never adopt a new turn stamp, release a pin or replay a mutation.
  */
+async function reconcileStaleReadTarget(ctx: PanelToolCtx, timeoutMs?: number): Promise<void> {
+  try {
+    const scope = ctx.tabId;
+    const route = scopeRoutedTabId(ctx);
+    const identity = ctx.panelConnectionIdentity?.();
+    const turn = currentWorkflowFence(ctx);
+    if (!route || !isUsablePanelConnectionIdentity(identity) || !turn.known || !turn.uuid) return;
+    const tab = ctx.bridge.workflowUuidFor(route);
+    if (!tab.known || !tab.uuid || tab.uuid === turn.uuid) return;
+    const pin = ctx.workflowTarget?.get(scope);
+    const result = await ctx.bridge.send(
+      { cmd: "workflow_list" },
+      { tabId: scope, timeoutMs: Math.min(1500, timeoutMs ?? 1500), maxReconnectRetries: 0 },
+    );
+    if (
+      !result || typeof result !== "object" ||
+      !("active_confirmed" in result) || result.active_confirmed !== true
+    ) return;
+    const proof = corroborateActiveForFence(result as Record<string, unknown>);
+    if (!proof.ok || responseWorkflowUuid(proof.active) !== turn.uuid) return;
+    const path = proof.active.path;
+    if (route.startsWith("tmp:")) {
+      if (path || proof.active.routing_key !== route) return;
+      if (pin?.mode === "pinned" && pin.path !== route) return;
+    } else {
+      if (!canonicalSavedRecordIdentity(proof.active) || typeof path !== "string") return;
+      if (route !== `wf:${identity.tabSessionId}:${path}` || !pinHonorsLiveCanvas(pin, proof.active)) return;
+    }
+    if (
+      scopeRoutedTabId(ctx) !== route ||
+      ctx.workflowTarget?.get(scope) !== pin ||
+      !sameTabIdentityForOutlineRetry(ctx, scope, identity)
+    ) return;
+    const current = ctx.bridge.workflowUuidFor(route);
+    if (!current.known || current.uuid !== tab.uuid) return;
+    // Also re-checks the turn's UUID and validates the server origin.
+    reconcileStampTarget(ctx, turn.uuid);
+  } catch {
+    // This optional probe must never make an otherwise readable graph unavailable.
+  }
+}
+
 /**
  * #2487 — whether the dispatch-time stamp-target gate would refuse a fenced
  * graph command from this session.
@@ -19674,6 +19762,13 @@ export function domOverlayScreenshotNote(nodes: Array<{ id: unknown; type: strin
   );
 }
 
+/**
+ * Resolve a workflow source for the strip/slice tools: an explicit `pack`,
+ * `path`, or inline `graph` — or, when none is given, the LIVE CANVAS via the
+ * panel's graph_serialize command. The canvas default exists because "flatten
+ * what I have open" is the common ask, and requiring a save-to-disk round trip
+ * first derailed real sessions (deleted placeholder files, 404 tabs).
+ */
 async function resolveWorkflowInput(
   args: Record<string, unknown>,
   ctx: PanelToolCtx,
@@ -21377,6 +21472,15 @@ function withRetryToken(d: PanelToolDef): PanelToolDef {
       const retryOf =
         typeof args.retry_of === "string" && args.retry_of !== "" ? args.retry_of : undefined;
       if (!retryOf) return d.handler(args, ctx);
+      const mappedCmd = RETRY_TOKEN_CMD_BY_TOOL[d.name];
+      const expectedCmd = mappedCmd === "workflow_save" && args.name ? "workflow_save_as" : mappedCmd;
+      const mismatch = "Retry rejected: retry_of refers to a different command or workflow. Nothing was repeated.";
+      const refusal = () => ctx.bridge?.mutationRetryRefusal?.(retryOf, ctx.tabId);
+      const initial = ctx.bridge?.peekDeliveredMutation?.(retryOf);
+      if (initial && initial.cmd !== expectedCmd) return fail(mismatch);
+      const initialRefusal = refusal();
+      if (initialRefusal) return fail(initialRefusal);
+
       // #694 — the retried attempt may have ALREADY LANDED. The bridge keeps a
       // late completion when a mutation replies after its reply timeout, and
       // this is the one moment we know the caller cares about that exact rid:
@@ -21405,55 +21509,44 @@ function withRetryToken(d: PanelToolDef): PanelToolDef {
         timeoutMs?: number,
         onDispatchedRid?: (rid: string) => void,
         beforeDispatch?: () => void,
+        options?: PanelToolCallOptions,
       ) => {
-        const cmdName = typeof cmd.cmd === "string" ? cmd.cmd : "";
-        const original = ctx.bridge?.peekDeliveredMutation?.(retryOf);
-        if (original) {
-          if (original.cmd !== cmdName) {
-            return ctx.call(cmd, timeoutMs, onDispatchedRid, beforeDispatch);
-          }
-          const settled = ctx.bridge.peekLateMutation?.(retryOf);
-          if (settled && mutationIdentityMatches(cmd, original.frame)) {
-            return Promise.resolve(
-              ok(settled.result !== undefined ? settled.result : { ok: true, retry_of: retryOf }),
-            );
-          }
-          if (mutationIdentityMatches(cmd, original.frame)) {
-            const replay: Record<string, unknown> = { ...original.frame, retry_of: retryOf };
-            delete replay.rid;
-            let retryRid: string | undefined;
-            const observeRetryRid = (dispatched: string): void => {
-              retryRid = dispatched;
-              onDispatchedRid?.(dispatched);
-            };
-            return ctx.call(replay, timeoutMs, observeRetryRid, beforeDispatch).then((res) => {
-              if (original.status !== "settled") reconcile.last = { cmd: replay, res, retryRid };
-              return res;
-            });
-          }
+        // A helper read or subgraph navigation is not the retried operation.
+        if (cmd.cmd !== expectedCmd) {
+          return ctx.call(cmd, timeoutMs, onDispatchedRid, beforeDispatch, options);
         }
-        // #2955 — no full receipt for this token (never seen, or evicted to an
-        // uncertainty marker): nothing here can prove the retry is the original's
-        // exact command on its receiver, so this path never settles anything.
-        return ctx.call(
-          // Ask the RETRY MAP's question, not the workflow fence's (codex gate).
-          // These were the same answer only while isMutatingGraphCommand
-          // over-classified — the #778 defect. Once the fence got its own effect
-          // ledger they diverged, and gating on the fence would have SILENTLY
-          // DROPPED a caller-supplied retry_of for the four UI-state commands the
-          // map admits on purpose: the schema accepts the token, the description
-          // promises dedupe, and nothing would reach the wire. A caller who
-          // believes their retry is deduped and is wrong is exactly the failure
-          // the token exists to prevent.
-          //
-          // A read probe inside a mutating handler (panel_flatten_workflow's
-          // graph_serialize) is still excluded — RETRY_TOKEN_CMDS contains no
-          // reads, which is asserted in panel-retry-identity.test.ts.
-          RETRY_TOKEN_CMDS.has(cmdName) ? { ...cmd, retry_of: retryOf } : cmd,
-          timeoutMs,
-          onDispatchedRid,
-          beforeDispatch,
-        );
+        const original = ctx.bridge?.peekDeliveredMutation?.(retryOf) ?? initial;
+        const reason = refusal();
+        if (reason) return Promise.resolve(fail(reason));
+        if (original && !mutationIdentityMatches(cmd, original.frame)) {
+          return Promise.resolve(fail(mismatch));
+        }
+        const settled = original && ctx.bridge.peekLateMutation?.(retryOf);
+        if (settled) {
+          return Promise.resolve(
+            ok(settled.result !== undefined ? settled.result : { ok: true, retry_of: retryOf }),
+          );
+        }
+        // A queued call can change targets while awaiting a sibling read.
+        const checkReceiver = () => {
+          beforeDispatch?.();
+          const reason = refusal();
+          if (reason) throw new Error(reason);
+        };
+        if (!original) {
+          return ctx.call({ ...cmd, retry_of: retryOf }, timeoutMs, onDispatchedRid, checkReceiver, options);
+        }
+        const replay: Record<string, unknown> = { ...original.frame, retry_of: retryOf };
+        delete replay.rid;
+        let retryRid: string | undefined;
+        const observeRetryRid = (dispatched: string): void => {
+          retryRid = dispatched;
+          onDispatchedRid?.(dispatched);
+        };
+        return ctx.call(replay, timeoutMs, observeRetryRid, checkReceiver, options).then((res) => {
+          if (original.status !== "settled") reconcile.last = { cmd: replay, res, retryRid };
+          return res;
+        });
       };
       const out = await d.handler(args, wrapped);
       // #2955 — the panel's rid ledger answers an exact retry of a retained
@@ -21490,7 +21583,6 @@ function withRetryToken(d: PanelToolDef): PanelToolDef {
       // permanent loss, one layer over. The caller gets no new token from a
       // failed retry, so a consumed notice here is unrecoverable.
       if (out.isError) return out;
-      const expectedCmd = RETRY_TOKEN_CMD_BY_TOOL[d.name];
       const landed = ctx.bridge?.takeLateMutation?.(retryOf);
       if (!landed || (expectedCmd !== undefined && landed.cmd !== expectedCmd)) return out;
       const secs = (landed.lateByMs / 1000).toFixed(1);
@@ -29881,17 +29973,14 @@ CHECKED FOR YOU: the graph read this message prescribes was just run, and it ` +
           // remote dispatch could sit here far longer than a local one.
           gate.deadline = Math.min(Date.now() + timing.budgetMs, overallDeadline);
           const remote = remoteProbeBase != null ? await recoveryPromise : null;
-          // The trigger reads the LAST observation, not the latched `sawDown` (codex r2):
-          // a remote tunnel/NAT can refuse one connection and then answer — 401, 503, a
-          // timeout, all of which classify "unknown" — leaving `sawDown` true for the rest
-          // of the window while the endpoint was responding the whole time. Reporting a
-          // dead server from that is a false alarm about someone's live install. Requiring
-          // the final sample to still be "down" means the claim describes where the window
-          // actually ENDED, which is the only thing this note asserts.
+          // A transient tunnel refusal can be the only sample before the
+          // deadline. Require two consecutive refusals at the end before
+          // reporting a sustained outage. Keep saw_down for cycle evidence.
           if (
             remote != null &&
             remote.sawDown &&
             !remote.ready &&
+            remote.previousStatus === "down" &&
             remote.lastStatus === "down"
           ) {
             const waited = Math.round(remote.waited_ms / 1000);
@@ -31092,7 +31181,7 @@ export function createPanelMcpServer(
   manifestOutcomeTarget?: () =>
     | { url: string; generation: number }
     | undefined,
-): McpSdkServerConfigWithInstance {
+): PanelSdkServer {
   // #2311 — record whether this agent was handed the user's own MCP servers, so
   // panel_list_mcp / panel_add_mcp report the session and not the config file.
   // Derived from the agent key rather than hardcoded to `true`: this function is
@@ -31172,11 +31261,16 @@ export function createPanelMcpServer(
     // types as `any` because the server normalizes a schema or a shape itself.
     return { ...def, inputSchema: strictPanelSchema(d.schema) };
   });
-  const server = createSdkMcpServer({
+  // A replacement must retain the per-conversation routing, original grants
+  // and policy, including a deliberately empty tool allowlist (#1524).
+  const freshTransport = () => createSdkMcpServer({
     name: "comfyui-panel",
     version: "1.0.0",
     tools,
-  }) as McpSdkServerConfigWithInstance & { rebindTab?: (newTabId: string) => void };
+  });
+  const server: PanelSdkServer = freshTransport();
+  server.freshTransport = freshTransport;
+  server.panelToolCount = tools.length;
   // Re-point this server's bound tab after a panel tab-id migration (#568 Defect
   // 1). ctx.tabId is read LIVE by every handler (and by call/confirm), so updating
   // it in place moves ALL panel_* routing onto the migrated tab — no stale id that

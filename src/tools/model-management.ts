@@ -14,6 +14,7 @@ import {
   describeManagerDestination,
   managerJobFilename,
   localDownloadCacheIdentity,
+  localRecoveryIdentity,
   currentLiveModelsRoot,
   MODEL_SUBDIRS,
 } from "../services/model-resolver.js";
@@ -32,6 +33,7 @@ import {
   type DownloadJob,
 } from "../services/download-jobs.js";
 import {
+  downloadCacheStatusNote,
   observeSegmentScratchAtPath,
   observeStagedPartialAtPath,
   type StagedPartialObservation,
@@ -391,6 +393,8 @@ async function progressViewForJob(
 async function exactPartialRecoveryAdvice(
   job: {
     url?: string;
+    target_subfolder?: string;
+    filename?: string;
     partialPath?: string;
     partialIdentity?: DownloadJob["partialIdentity"];
   },
@@ -419,7 +423,9 @@ async function exactPartialRecoveryAdvice(
   const observedPath = partial.state === "present" ? partial.path : scratch.path;
   let currentIdentity: ReturnType<typeof localDownloadCacheIdentity>;
   try {
-    currentIdentity = localDownloadCacheIdentity(job.url);
+    currentIdentity = job.partialIdentity.destination_staging
+      ? await localRecoveryIdentity(job.url, job.partialIdentity, job.target_subfolder, job.filename)
+      : localDownloadCacheIdentity(job.url);
   } catch {
     return partial.state === "present"
       ? `the exact staged ${formatBytes(partial.bytes)} partial is observed at ${partial.path}, but the current local request identity could not be established; do not re-issue it.`
@@ -476,6 +482,8 @@ async function exactPartialRecoveryAdvice(
 async function afterCancelAdvice(
   job: {
     url?: string;
+    target_subfolder?: string;
+    filename?: string;
     viaManager?: boolean;
     viaPack?: boolean;
     partialPath?: string;
@@ -509,7 +517,7 @@ export function registerModelManagementTools(server: McpServer): void {
       '- action:"search" — Search HuggingFace Hub for models usable in ComfyUI (checkpoints, LoRAs, VAEs, ControlNets, etc.); `query` is required. Read-only and network-only: queries HuggingFace over HTTP, does NOT require a running ComfyUI or COMFYUI_PATH and does not download anything. Returns a ranked list with modelId, author, downloads, likes, and tags. Pick a result\'s download URL and pass it to action:"download". For CIVITAI searches (\'find a Flux LoRA on Civitai\') use action:"search_civitai" instead — it filters by type + base model and returns ids for action:"download_civitai". For packs of custom nodes (not models) use search_custom_nodes.\n' +
       '- action:"search_civitai" — Search CivitAI by keyword for checkpoints, LoRAs, embeddings, VAEs, and ControlNets — THE action for \'find me a <base model> LoRA on Civitai\'. Read-only and network-only (public CivitAI REST API; no token or running ComfyUI required; CIVITAI_API_TOKEN unlocks gated results). Filter by `types` (LORA, Checkpoint, TextualInversion, VAE, Controlnet, …) and `base_models` (CivitAI labels: \'Flux.1 D\', \'SDXL 1.0\', \'SD 1.5\', \'Pony\', \'Illustrious\', \'Wan Video\') — ALWAYS pass base_models when the user\'s checkpoint family is known, so results actually fit their setup. Each hit returns the model_id and version_id that action:"download_civitai" takes directly, plus trigger words to use in the prompt after installing. Flow: action:"search_civitai" → pick a hit → action:"download_civitai" {model_version_id, target_subfolder} → wire/prompt with the trained words. Pass `creator` (exact username, e.g. from action:"search_creators") to list ONE creator\'s models — with or without a `query`; at least one of the two is required. SFW-only by default. For HuggingFace search use action:"search".\n' +
       '- action:"search_creators" — Find CivitAI CREATORS — THE action for \'who are the top creators on Civitai\' and \'find creator <name>\'. Read-only and network-only (no token or running ComfyUI required). Two modes: with NO `query` it returns the site\'s creator LEADERBOARD (civitai.com/leaderboard — rank, score, downloads, likes; pick a `board`: \'overall\' [default], \'overall_90\' [last 90 days], \'overall_nsfw\' [mature], \'new_creators\' [first model <30 days ago]); with a `query` it searches usernames (public /api/v1/creators; partial match, returns model counts, NOT ranked). Each hit\'s username feeds action:"search_civitai" {creator: <username>} directly. SCOPE CAVEAT: the /api/v1/creators index only lists creators who have published MODELS. A creator who posts only images/videos (no models) legitimately returns 0 hits here — that is a gap in this endpoint, NOT proof the creator doesn\'t exist. For a media-only creator, browse their images via the panel CivitAI browser (panel_open_civitai {creator}) or the logged-in browser session instead.\n' +
-      '- action:"download_civitai" — Download a model from CivitAI into the connected ComfyUI\'s models/ directory. Requires `target_subfolder` plus at least one of `model_id` / `model_version_id`. Resolves a CivitAI model id (latest version) or a model-version id to a download URL via the CivitAI REST API. LOCAL ComfyUI (COMFYUI_PATH set): streams the file to disk under <COMFYUI_PATH>/models/<target_subfolder>/ (or under optional `model_root` when that absolute directory is already listed by list_local_models action:"list_paths") and returns the saved absolute path. REMOTE ComfyUI: the ComfyUI host fetches it itself — through the comfyui-mcp-panel pack\'s downloader when the host advertises it (see action:"download"; the configured CIVITAI_API_TOKEN or a per-request `auth` is forwarded as a header for that one transfer), otherwise through ComfyUI-Manager\'s install-model task. Gated/early-access models require CIVITAI_API_TOKEN (sent as a bearer header, never in the URL) — or pass a per-request `auth`, which overrides the configured token for that download; a Manager-side fetch cannot carry either and relies on tokens configured on the ComfyUI host. NOTE (Manager fallback): Manager only installs entries that match its own model list exactly, and reports the queue task \'done\' even on failure — so a Manager dispatch does not guarantee the file landed.\n' +
+      '- action:"download_civitai" — Download a model from CivitAI into the connected ComfyUI\'s models/ directory. Requires `target_subfolder` plus at least one of `model_id` / `model_version_id`. Resolves a CivitAI model id (latest version) or a model-version id to a download URL via the CivitAI REST API. LOCAL ComfyUI (COMFYUI_PATH set): streams the file to disk under <COMFYUI_PATH>/models/<target_subfolder>/ (or under optional `model_root` when that absolute directory is already listed by list_local_models action:"list_paths") and returns the saved absolute path. REMOTE ComfyUI: the ComfyUI host fetches it itself — through the comfyui-mcp-panel pack\'s downloader when the host advertises it (see action:"download"; the configured CIVITAI_API_TOKEN or a per-request `auth` is forwarded as a header for that one transfer), otherwise through ComfyUI-Manager\'s install-model task. Gated models require access. A local stdio downloader can use a separate read-only Civitai sign-in (comfyui-mcp civitai login). CIVITAI_API_TOKEN takes precedence (sent as a bearer header, never in the URL) — or pass a per-request `auth`, which overrides the configured token for that download; a Manager-side fetch cannot carry either and relies on tokens configured on the ComfyUI host. NOTE (Manager fallback): Manager only installs entries that match its own model list exactly, and reports the queue task \'done\' even on failure — so a Manager dispatch does not guarantee the file landed.\n' +
       '- action:"resolve_missing" — Find the model files a `workflow` needs but this ComfyUI does NOT have, and search CivitAI + HuggingFace for installable candidates. THE action for \'this Template says a model is missing — go get it\'. Detects by comparing each model widget against the option list the server actually publishes, so it covers checkpoints, LoRAs, VAEs, ControlNets, UNets, CLIP and custom-pack model types without any per-node mapping. Each candidate reports size, source, precision/quantisation (fp16 / fp8 / GGUF Q4_K_M …) and whether it FITS this GPU\'s VRAM — so when the exact file is too big you can see the quantised variant that isn\'t. Read-only: it downloads nothing. Pass a chosen candidate to action:"download" (url) or action:"download_civitai" (id), using the reported directory as target_subfolder. For missing custom NODE PACKS (not models) use list_packs (action:"install_deps") instead.',
     {
       action: z
@@ -1130,7 +1138,7 @@ async function downloadAction(args: {
                   `${placement.warning}\n\n` +
                   `Do NOT tell the user the model is ready — it is not visible to the server that would load it.`
                 : `Model ${placement.pathLabel}${placement.pathQualifier}:\n${job.path}\n\n` +
-                  `NOTE: ${placement.warning}`;
+                  `${placement.unverifiedRoot ? "WARNING" : "NOTE"}: ${placement.warning}`;
           return {
             content: [{ type: "text", text }],
           };
@@ -1190,6 +1198,10 @@ async function statusAction(args: {
             ? [byId ?? byUrl].filter((j): j is DownloadJob => !!j)
             : listDownloadJobs();
 
+        // Unfiltered status is the one place old cache entries remain visible
+        // after a restart. Keep individual progress polls free of directory IO.
+        const cacheNote = args.id || args.url || args.tray_id ? "" : await downloadCacheStatusNote();
+
         if (list.length === 0) {
           // #822: an id that answers to SEVERAL downloads resolved to none. That is
           // not "no such download" — reporting it as one turns "could not determine
@@ -1244,7 +1256,7 @@ async function statusAction(args: {
                   // reconnect empties it while transfers keep streaming.
                   : emptyDownloadListingNote({
                       storeCreatedMs: describeRecordStore().createdMs,
-                    }),
+                    }) + cacheNote,
               },
             ],
           };
@@ -1318,7 +1330,7 @@ async function statusAction(args: {
                   `\n    dispatched to the ${isRemoteMode() ? "remote" : "connected"} ComfyUI via ComfyUI-Manager (server-side fetch)${isRemoteMode() ? "" : " — no local models directory was resolvable, so this MCP could not stream it itself; that is a routing fallback, not a remote server"}: ${j.path}\n    NOTE: ${placement.warning}`
                 : placement.confirmed
                   ? `\n    ${placement.pathLabel}${placement.pathQualifier}: ${j.path}`
-                  : `\n    ${placement.pathLabel}${placement.pathQualifier}: ${j.path}\n    ${placement.wrongPlace ? "WARNING" : "NOTE"}: ${placement.warning}`
+                  : `\n    ${placement.pathLabel}${placement.pathQualifier}: ${j.path}\n    ${placement.wrongPlace || placement.unverifiedRoot ? "WARNING" : "NOTE"}: ${placement.warning}`
               : j.status === "error"
                 ? j.interruptedByRestart
                   ? // #1148 — NOT a transfer failure. The process that was
@@ -1406,18 +1418,21 @@ async function statusAction(args: {
                 : "re-downloading in full";
             resumeNote = `\n    resume: ${diag.outcome} — ${fate} because ${why}; ${next}`;
           }
+          const stagingNote = j.partialIdentity?.destination_staging
+            ? "\n    Staged on the destination volume. No additional home cache copy."
+            : "";
           const networkRouteNote =
             !j.viaManager && j.downloadRoute
               ? `\n    network: ${j.downloadRoute} (download-only route; ComfyUI API calls are not affected)`
               : "";
-          return `${head}${progress.note}${detail}${collisionNote}${staleNote}${resumeNote}${networkRouteNote}\n    from: ${j.url}`;
+          return `${head}${progress.note}${detail}${collisionNote}${staleNote}${resumeNote}${stagingNote}${networkRouteNote}\n    from: ${j.url}`;
         });
 
         const header =
           collidingIds.length > 0
             ? `## Downloads\n\nNOTE: ${collidingIds.length} id(s) below name MORE THAN ONE download (same destination file, different source URLs). Use the \`tray_id\` shown on each row — not the id alone — with \`action:"status"\` and \`action:"cancel"\`.\n`
             : "## Downloads\n";
-        return { content: [{ type: "text", text: `${header}\n${lines.join("\n")}` }] };
+        return { content: [{ type: "text", text: `${header}\n${lines.join("\n")}${cacheNote}` }] };
       } catch (err) {
         return errorToToolResult(err);
       }

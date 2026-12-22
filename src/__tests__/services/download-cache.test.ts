@@ -1883,26 +1883,91 @@ try {
     await expect(readFile(out, "utf-8")).resolves.toBe("real bytes this time");
   });
 
-  it("evicts least-recently-used cache files when the optional limit is exceeded", async () => {
-    process.env.COMFYUI_LRU_CACHE_SIZE_GB = String(12 / 1024 / 1024 / 1024);
-    await fsPromises.mkdir(cacheDir, { recursive: true });
-    const oldFile = join(cacheDir, "old.safetensors");
-    await writeFile(oldFile, "0123456789");
+  it("evicts only known cache fills in a custom directory and leaves installed files intact", async () => {
+    process.env.COMFYUI_LRU_CACHE_SIZE_GB = String(12 / 1024 ** 3);
+    const old = "https://example.com/models/old.safetensors";
+    const fresh = "https://example.com/models/new.safetensors";
+    const oldFile = cachePaths(old).target;
+    fetchMock.mockResolvedValueOnce(okResponse("0123456789"));
+    const installed = await downloadModel(old, "checkpoints", "old.safetensors");
     const oldDate = new Date("2000-01-01T00:00:00.000Z");
-    await utimes(oldFile, oldDate, oldDate);
+    // APFS also rewrites birth time if mtime is moved before creation.
+    // Let the real next fill sort newer without changing the file identity.
+    const touched = (await stat(oldFile)).mtimeMs;
+    await waitFor(() => expect(Date.now()).toBeGreaterThan(touched + 2));
+    const unrelated = [
+      "model.safetensors", "readme.txt", "a".repeat(32) + ".safetensors",
+      "b".repeat(32), ".partial", ".download.partial.seg",
+    ];
+    for (const name of unrelated) {
+      await writeFile(join(cacheDir, name), "unrelated");
+      await utimes(join(cacheDir, name), oldDate, oldDate);
+    }
     fetchMock.mockResolvedValueOnce(okResponse("new!"));
+    await downloadModel(fresh, "checkpoints", "new.safetensors");
+    await expect(stat(oldFile)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readFile(installed, "utf8")).toBe("0123456789");
+    expect(await readFile(cachePaths(fresh).target, "utf8")).toBe("new!");
+    for (const name of unrelated) expect(await readFile(join(cacheDir, name), "utf8")).toBe("unrelated");
+  });
 
-    await downloadModel(
-      "https://example.com/models/new.safetensors",
-      "checkpoints",
-      "new.safetensors",
-    );
+  it("never claims a replacement file or a pre-existing cache hit for custom eviction", async () => {
+    process.env.COMFYUI_LRU_CACHE_SIZE_GB = String(12 / 1024 ** 3);
+    const old = "https://example.com/models/old.safetensors";
+    const hit = "https://example.com/models/hit.safetensors";
+    fetchMock.mockResolvedValueOnce(okResponse("0123456789"));
+    await downloadModel(old, "checkpoints", "old.safetensors");
+    const { target } = cachePaths(old);
+    await rm(target);
+    await writeFile(target, "user model");
+    await writeFile(cachePaths(hit).target, "other user");
+    await downloadModel(hit, "checkpoints", "hit.safetensors");
+    fetchMock.mockResolvedValueOnce(okResponse("next payload"));
+    await downloadModel("https://example.com/next", "checkpoints", "next.safetensors");
+    expect(await readFile(target, "utf8")).toBe("user model");
+    expect(await readFile(cachePaths(hit).target, "utf8")).toBe("other user");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 
-    const cacheFiles = await readdir(cacheDir);
-    expect(cacheFiles).not.toContain("old.safetensors");
-    expect(cacheFiles).toHaveLength(1);
-    const remaining = join(cacheDir, cacheFiles[0]);
-    expect((await stat(remaining)).size).toBe(4);
+  it("never evicts the file it just installed when target and cache coincide", async () => {
+    process.env.COMFYUI_LRU_CACHE_SIZE_GB = String(1 / 1024 ** 3);
+    const url = "https://example.com/models/tiny.safetensors";
+    const { target } = cachePaths(url);
+    const { downloadWithCache } = await import("../../services/download-cache.js");
+    fetchMock.mockResolvedValueOnce(okResponse("installed"));
+    await downloadWithCache({ url, headers: {}, targetPath: target });
+    expect(await readFile(target, "utf8")).toBe("installed");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips a live writer and can evict an extensionless cache fill after release", async () => {
+    process.env.COMFYUI_LRU_CACHE_SIZE_GB = String(12 / 1024 ** 3);
+    const url = "https://example.com/download/1234";
+    const entry = downloadCacheIdentity(url, {});
+    fetchMock.mockResolvedValueOnce(okResponse("0123456789"));
+    await downloadModel(url, "checkpoints", "old.safetensors");
+    const lock = entry.partialPath + ".lock";
+    const owner = JSON.stringify({ pid: process.pid, updated: Date.now(), token: "not-this-transfer" });
+    await writeFile(lock, owner);
+    const touched = (await stat(entry.cachePath)).mtimeMs;
+    await waitFor(() => expect(Date.now()).toBeGreaterThan(touched + 2));
+    fetchMock.mockResolvedValueOnce(okResponse("abcd"));
+    await downloadModel("https://example.com/b", "checkpoints", "b.safetensors");
+    expect(await readFile(lock, "utf8")).toBe(owner);
+    expect(await readFile(entry.cachePath, "utf8")).toBe("0123456789");
+    await rm(lock);
+    fetchMock.mockResolvedValueOnce(okResponse("efgh"));
+    await downloadModel("https://example.com/c", "checkpoints", "c.safetensors");
+    await expect(stat(entry.cachePath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("an LRU scan failure after commit cannot trigger a second download", async () => {
+    process.env.COMFYUI_LRU_CACHE_SIZE_GB = "1";
+    vi.spyOn(downloadCacheFs, "readdir").mockRejectedValueOnce(Object.assign(new Error("denied"), { code: "EACCES" }));
+    fetchMock.mockResolvedValueOnce(okResponse("once"));
+    const out = await downloadModel("https://example.com/once", "checkpoints", "once.safetensors");
+    expect(await readFile(out, "utf8")).toBe("once");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -2031,6 +2096,38 @@ describe("downloadModel model-payload validation (#473)", () => {
     await expect(
       downloadModel("https://civitai.com/api/download/models/1", "loras", "c.safetensors"),
     ).rejects.toThrow(/CIVITAI_API_TOKEN/);
+  });
+
+  it.each([
+    "https://civitai.com/storage/temporary",
+    "https://f001.backblazeb2.com/model",
+    "https://civitai-delivery-worker-prod.example.r2.cloudflarestorage.com/model",
+  ])("drops download-only OAuth on every redirect to %s (#3026)", async (location) => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 307, headers: { location } }));
+    fetchMock.mockResolvedValueOnce(okResponse("model bytes"));
+    const file = await downloadModel("https://civitai.com/api/download/models/123", "loras", "m.safetensors",
+      { type: "bearer", token: "download-only", source: "civitai-oauth" }, false);
+    expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe("Bearer download-only");
+    expect(fetchMock.mock.calls[1][1].headers.Authorization).toBeUndefined();
+    expect(await readFile(file, "utf8")).toBe("model bytes");
+  });
+
+  it("does not follow unexpected OAuth storage redirects or disclose issuer errors (#3026)", async () => {
+    const url = "https://civitai.com/api/download/models/123";
+    const auth = { type: "bearer", token: "download-only", source: "civitai-oauth" } as const;
+    fetchMock.mockResolvedValueOnce(new Response(null, {
+      status: 307, headers: { location: "https://other.example.com/login?token=download-only" },
+    }));
+    await expect(downloadModel(url, "loras", "m.safetensors", auth, false))
+      .rejects.toThrow(/^Civitai returned an invalid storage redirect\.$/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fetchMock.mockResolvedValueOnce(new Response("download-only", { status: 401, statusText: "download-only" }));
+    await expect(downloadModel(url, "loras", "m.safetensors", auth, false))
+      .rejects.toThrow(/^Civitai download failed \(HTTP 401\)\. Check access to this model and run comfyui-mcp civitai status\.$/);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await expect(downloadModel(url, "loras", "m.safetensors", auth, true))
+      .rejects.toThrow(/cannot authenticate a server-side download/);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("a CivitAI 401 with a per-request `auth` override blames the override, not a missing token (#1635)", async () => {

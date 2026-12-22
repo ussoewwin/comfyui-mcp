@@ -203,6 +203,8 @@ function isProvenSameTab(ctx: SendCtx, conn: Conn): boolean {
 }
 
 type Pending = {
+  receiptTimer?: ReturnType<typeof setTimeout>;
+  receiptRequested?: boolean;
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -227,6 +229,8 @@ class PendingReplies extends Map<string, Pending> {
   }
 
   override delete(rid: string): boolean {
+    const probe = this.get(rid)?.receiptTimer;
+    if (probe) clearTimeout(probe);
     const removed = super.delete(rid);
     if (removed) this.onRemoved();
     return removed;
@@ -353,6 +357,8 @@ interface Conn {
    *  updated — a wall of text traded for nothing at all, which is the worse failure. When
    *  this is false the caller falls back to a visible `say`. */
   acceptsAgentNotes: boolean;
+  /** Read-only request for a completed edit on this same connection (#517). */
+  supportsMutationReplyRequest: boolean;
   /**
    * Painter kinds THIS hello advertised the panel can render (`show_media_kinds`
    * array). Re-read per hello, never inherited — a reconnect may be a different
@@ -2240,7 +2246,7 @@ export function exactFrameKey(frame: Record<string, unknown>): string | undefine
   const canon = (v: unknown): unknown => {
     if (Array.isArray(v)) return v.map(canon);
     if (v && typeof v === "object") {
-      const out: Record<string, unknown> = {};
+      const out: Record<string, unknown> = Object.create(null);
       for (const k of Object.keys(v as Record<string, unknown>).sort()) {
         out[k] = canon((v as Record<string, unknown>)[k]);
       }
@@ -2745,6 +2751,7 @@ export class UiBridge {
       tabId: string;
       ts: number;
       lateByMs: number;
+      incarnation?: string;
       result?: unknown;
       frame: Record<string, unknown>;
     }
@@ -3638,6 +3645,7 @@ export class UiBridge {
             (msg as { enforces_promoted_parent_rail_at_write?: unknown })
               .enforces_promoted_parent_rail_at_write === true,
           // Re-read per hello like the stamps above: a reconnect can be a different build.
+          supportsMutationReplyRequest: msg.supports_mutation_reply_request === true,
           acceptsAgentNotes:
             (msg as { accepts_agent_notes?: unknown }).accepts_agent_notes === true,
           // #2017 — painter kinds THIS hello claimed. Never inherited: an omitted
@@ -3815,6 +3823,18 @@ export class UiBridge {
         return;
       }
 
+      if (msg.type === "mutation_reply") {
+        // Only a requested reply from the original socket can complete a
+        // live waiter. Never route an envelope through the stray-ack FIFO.
+        if (!msg.reply || typeof msg.reply !== "object" || Array.isArray(msg.reply)) return;
+        const reply = msg.reply as Record<string, unknown>;
+        if (typeof reply.rid !== "string" || reply.ok !== true || replyLeavesOutcomeUnknown(reply)) return;
+        const pending = this.pending.get(reply.rid);
+        if (!pending?.receiptRequested || pending.sock !== sock) return;
+        if (!this.liveConnForTab(pending.ctx.tabId, sock)?.supportsMutationReplyRequest) return;
+        this.settlePendingReply(reply.rid, pending, reply, sock);
+        return;
+      }
       const rid = typeof msg.rid === "string" ? msg.rid : undefined;
       if (rid) {
         const p = this.pending.get(rid);
@@ -3875,6 +3895,9 @@ export class UiBridge {
           // recorded as late) while a sibling graph_set_widget on THIS socket
           // is still blocked. Deliver the result to that waiter instead of
           // stranding the MCP tool call.
+          // The original can arrive after its recovered receipt. That
+          // duplicate cannot be evidence for a sibling widget on the node.
+          if (this.settledMutations.has(rid)) return;
           const fifo = this.findFifoPendingForSetWidgetReply(sock, msg);
           if (fifo) {
             this.askRidToId.delete(rid);
@@ -5081,6 +5104,7 @@ export class UiBridge {
       tabId: started.tabId,
       ts: now,
       lateByMs: now - started.ts,
+      incarnation: started.incarnation,
       frame: started.frame,
       ...retainableLateResult(msg.result),
     });
@@ -5146,6 +5170,36 @@ export class UiBridge {
       out.push({ rid, cmd: e.cmd, tabId: e.tabId, ts: e.ts, frame: e.frame, status: e.status });
     }
     return out;
+  }
+
+  /**
+   * #517: check the actual receiver before returning a late result or
+   * forwarding an explicit retry. A scope address can follow a different
+   * tab, and a reused tab key can point at a different browser document.
+   * A token unknown here can still have an exact receipt in the panel.
+   */
+  mutationRetryRefusal(rid: string, tabId: string): string | undefined {
+    this.pruneLateMutations();
+    const original = this.deliveredMutations.get(rid) ?? this.lateMutations.get(rid);
+    if (!original) {
+      for (const marker of this.uncertainty.values()) {
+        if (marker.rids.has(rid)) {
+          return "Retry rejected: the original command expired and its outcome is unknown. " +
+            "Nothing was repeated. Check the live workflow before issuing a new edit.";
+        }
+      }
+      return undefined;
+    }
+    const mismatch = "Retry rejected: the original tab or workflow is no longer the target. Nothing was repeated.";
+    try {
+      const live = this.resolveTarget(tabId);
+      if (original.tabId !== live.tabId || original.incarnation !== live.incarnationId) return mismatch;
+      const stamp = this.workflowUuidFor(commandStampAddress(original, tabId, live.tabId));
+      if (!stamp.known) return original.frame.workflow_uuid === undefined ? undefined : mismatch;
+      return stamp.uuid === original.frame.workflow_uuid ? undefined : mismatch;
+    } catch {
+      return mismatch;
+    }
   }
 
   /** Look up a delivered mutation by rid without draining a late completion. */
@@ -7359,6 +7413,43 @@ export class UiBridge {
    *  Reused verbatim when an idempotent read is re-dispatched onto a fresh socket
    *  after a mid-command reconnect (so resume runs the exact same path as a first
    *  send). Rejections/resolutions go through the shared SendCtx. */
+  /**
+   * #517: when a panel edit has already applied but its WebSocket reply was
+   * lost, recover the original result inside the caller's existing budget.
+   * No command or arguments go on this frame. An absent, old, disconnected
+   * or busy panel keeps the ordinary timeout and late-reply behavior.
+   */
+  private requestMissingEditReply(rid: string, pending: Pending, budgetMs: number): void {
+    if (budgetMs < 250 || !this.lateMutationFilter?.(pending.cmd)) return;
+    if (!pending.cmd.startsWith("graph_") && !pending.cmd.startsWith("workflow_")) return;
+    const start = Date.now();
+    const last = Math.floor(budgetMs * 0.85);
+    // One early probe for a dropped reply, then sparse checks for longer
+    // operations. No probes remain scheduled after the waiter is removed.
+    const times = [Math.min(1500, Math.floor(budgetMs / 2)), 7000, 25000]
+      .filter((ms) => ms < last - 100);
+    times.push(last);
+    const schedule = (index: number) => {
+      const at = times[index];
+      if (at === undefined) return;
+      pending.receiptTimer = setTimeout(() => {
+        if (this.pending.get(rid) !== pending || Date.now() >= pending.ctx.deadline) return;
+        const sock = pending.sock;
+        if (!sock || sock.readyState !== WebSocket.OPEN) return;
+        if (!this.liveConnForTab(pending.ctx.tabId, sock)?.supportsMutationReplyRequest) return;
+        pending.receiptRequested = true;
+        try {
+          sock.send(JSON.stringify({ type: "request_mutation_reply", request_id: rid }));
+        } catch {
+          return; // the original waiter still owns its outcome
+        }
+        schedule(index + 1);
+      }, Math.max(0, start + at - Date.now()));
+      pending.receiptTimer.unref?.();
+    };
+    schedule(0);
+  }
+
   private dispatch(conn: Conn, ctx: SendCtx): void {
     const cmd = ctx.command;
     // Never let a re-dispatch (reconnect resume) extend the caller's original
@@ -7510,6 +7601,7 @@ export class UiBridge {
       else delete frame.workflow_uuid;
       conn.sock.send(JSON.stringify(frame));
       this.rememberDeliveredMutation(rid, cmd.cmd, ctx.tabId, frame, conn.incarnationId);
+      if (conn.supportsMutationReplyRequest) this.requestMissingEditReply(rid, pending, replyTimeoutMs);
       // #2955 — tell the issuer which receipt its send became. Only a recorded
       // mutation receipt (never a read, never a run) is reported.
       if (ctx.owner !== undefined && cmd.cmd !== "graph_run" && this.deliveredMutations.has(rid)) {

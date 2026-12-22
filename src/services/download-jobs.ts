@@ -22,6 +22,7 @@ import {
   liveListingHasEntry,
   managerJobFilename,
   localDownloadCacheIdentity,
+  localRecoveryIdentity,
   resolveDownloadTarget,
   resolveServerSideRoute,
   shouldDispatchDownloadToManager,
@@ -51,6 +52,7 @@ import {
   type PersistedDownloadJob,
 } from "./download-progress.js";
 import { logger } from "../utils/logger.js";
+import { destinationPartialPath } from "./download-staging.js";
 import { observeStagedPartialAtPath } from "./download-cache.js";
 
 export interface DownloadJob {
@@ -498,6 +500,7 @@ export async function startDownloadJob(
   // too (the local callback race is inherently local, but this keeps the server
   // write single-writer and the last-started result deterministic).
   let serializeKey: string;
+  let localTargetPath: string | undefined;
   /** Did the live server ALREADY list this exact entry before we started? Filled in
    *  by `captureListingBaseline` inside `settled` — NOT here. See #1374 review P1-2
    *  at the capture site for why the position matters. */
@@ -511,6 +514,7 @@ export async function startDownloadJob(
   if (!dispatchToManager) {
     const target = await resolveDownloadTarget(url, targetSubfolder, filename, modelRoot);
     baselineName = target.filename;
+    localTargetPath = target.targetPath;
     // Fold auth into the destination key too (#467 P1-A): two concurrent calls to
     // the SAME on-disk destination with DIFFERENT auth are DIFFERENT downloads
     // (different representations) and must NOT dedup to one writer/one job.
@@ -794,6 +798,9 @@ export async function startDownloadJob(
               const identity = localDownloadCacheIdentity(url, auth);
               if (identity.partialPath === partialPath) {
                 job.partialIdentity = identity.partialIdentity;
+              } else if (localTargetPath &&
+                  partialPath === destinationPartialPath(identity.partialIdentity.cache_key, localTargetPath)) {
+                job.partialIdentity = { ...identity.partialIdentity, destination_staging: true };
               } else {
                 job.partialIdentity = undefined;
                 logger.warn(
@@ -1239,6 +1246,8 @@ export interface PlacementReport {
   confirmed: boolean;
   /** True when the file exists on disk but the live server will NOT read it. */
   wrongPlace: boolean;
+  /** A local file is on disk but the server's models root is unverified. */
+  unverifiedRoot?: boolean;
   /** How to introduce the path. "landed at" is reserved for a CONFIRMED placement —
    *  an unverified state must not borrow the settled-sounding phrase (codex gate). */
   pathLabel: string;
@@ -1462,15 +1471,21 @@ export function describePlacement(
         warning:
           `NOT VISIBLE to the connected ComfyUI — ${job.verify_note ?? "the running server does not list this file."}`,
       };
-    case "unknown":
+    case "unknown": {
+      const unverifiedRoot = job.disk_verified === true && !job.verified_root;
       return {
         confirmed: false,
         wrongPlace: false,
+        ...(unverifiedRoot ? { unverifiedRoot: true } : {}),
         pathLabel: "written to",
         pathQualifier: diskQualifier(job),
         warning:
-          `visibility to the connected ComfyUI is UNCONFIRMED${noteClause(job.verify_note)}. Check list_local_models before relying on it.`,
+          (unverifiedRoot
+            ? "Model directory unverified. Check COMFYUI_PATH against the running install or launch ComfyUI with an absolute --base-directory before downloading more files. "
+            : "") +
+          `Visibility to the connected ComfyUI is UNCONFIRMED${noteClause(job.verify_note)}. Check list_local_models before relying on it.`,
       };
+    }
     default:
       // "pending" and undefined (pre-fix record) alike: the file landed, the check
       // has not concluded. Never rendered as a confirmed success.
@@ -2108,7 +2123,9 @@ export async function adoptOrphanedDownloadJobs(): Promise<OrphanedDownloadAdopt
     // choose a different path or turn a redacted record into a recovery request.
     let currentIdentity: ReturnType<typeof localDownloadCacheIdentity>;
     try {
-      currentIdentity = localDownloadCacheIdentity(rec.url);
+      currentIdentity = persistedIdentity.destination_staging
+        ? await localRecoveryIdentity(rec.url, persistedIdentity, rec.target_subfolder, rec.filename)
+        : localDownloadCacheIdentity(rec.url);
     } catch {
       continue;
     }
