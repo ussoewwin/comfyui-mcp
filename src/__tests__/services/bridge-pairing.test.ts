@@ -68,7 +68,7 @@ describe("bridge pairing key store", () => {
 
 describe("pairing banner", () => {
   // The panel moved the pairing field: it is now a card at the top of the menu behind
-  // the status pill (panel#2362). Panels up to 0.15.189 still have it under
+  // the gear (panel#2362). Panels up to 0.15.189 still have it under
   // Settings → Advanced, so the banner has to work for both.
   it("says where the code goes in the panel, for the current and the older layout", async () => {
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
@@ -81,7 +81,7 @@ describe("pairing banner", () => {
     const lines = printed.split("\n");
     // The prose is hard-wrapped, so compare with the line breaks folded away.
     const prose = printed.replace(/\s+/g, " ");
-    expect(prose).toContain("Click the status pill at the top of the panel");
+    expect(prose).toContain("Press the gear at the top of the panel");
     expect(prose).toContain("pairing card");
     expect(prose).toContain("Panel 0.15.189 and older: Settings → Advanced → Pairing code.");
     // The bare code sits on a line of its own, so it copies without the label.
@@ -92,6 +92,29 @@ describe("pairing banner", () => {
       if (line.includes(key) || line.includes(pod)) continue;
       expect(line.length, line).toBeLessThanOrEqual(68);
     }
+  });
+
+  it("keeps the code out of the desktop app's log", async () => {
+    vi.stubEnv("COMFYUI_MCP_QUIET_PAIRING", "1");
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const { announcePairingOnce } = await import("../../services/bridge-pairing.js");
+    announcePairingOnce("https://quiet-3000.proxy.runpod.net", "SECRET_KEY");
+    const printed = stderr.mock.calls.map(([s]) => String(s)).join("");
+    expect(printed).toContain("https://quiet-3000.proxy.runpod.net");
+    expect(printed).not.toContain("SECRET_KEY");
+    expect(printed).not.toContain("cmcp-pair");
+    vi.unstubAllEnvs();
+  });
+
+  it.each([undefined, "", "0"])("still prints the link and the code in a terminal (setting: %o)", async (value) => {
+    vi.stubEnv("COMFYUI_MCP_QUIET_PAIRING", value);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const { announcePairingOnce } = await import("../../services/bridge-pairing.js");
+    announcePairingOnce("https://loud-3000.proxy.runpod.net", "SECRET_KEY");
+    const lines = stderr.mock.calls.map(([s]) => String(s)).join("").split("\n");
+    expect(lines).toContain("   https://loud-3000.proxy.runpod.net/#cmcp-pair=SECRET_KEY");
+    expect(lines).toContain("   SECRET_KEY");
+    vi.unstubAllEnvs();
   });
 });
 

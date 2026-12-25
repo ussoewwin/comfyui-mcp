@@ -18,6 +18,7 @@ import { parseSessionIdleMs, startHttpServer } from "./transport/http.js";
 import { resolveToolSurfacePolicy } from "./tools/tool-surface-filter.js";
 import { applyConnectUrl, isLocalMode } from "./config.js";
 import { ensurePanelInstalled } from "./services/panel-installer.js";
+import { SECOND_COPY_STEPS } from "./services/panel-recovery.js";
 import { adoptOrphanedDownloadJobs } from "./services/download-jobs.js";
 import { checkAndSelfUpdate } from "./services/self-update.js";
 import { tr } from "./i18n/index.js";
@@ -107,7 +108,7 @@ function ensurePanelOnLoad(): void {
         case "shadowed":
           logger.warn(
             "Panel auto-install: a SHADOW copy in custom_nodes may be served instead of the real panel (#641). " +
-              "Move the backup dir OUT of custom_nodes and hard-refresh the ComfyUI tab.",
+              SECOND_COPY_STEPS,
             res,
           );
           break;
@@ -165,8 +166,13 @@ function adoptOrphanedDownloadsOnLoad(): void {
  * vX" note — the running process can't hot-swap its own code. NEVER updates a
  * dev (npm link) install, hard-timed-out, and never throws. Opt out with
  * COMFYUI_MCP_AUTOUPDATE=0. Mirrors the panel auto-install ensure pattern.
+ *
+ * Not when the bridge started this server for one of its agents: that agent is about to
+ * work, and npm removes the whole package before it puts the new one in place. The bridge
+ * updates it itself, once nothing is running.
  */
 function selfUpdateOnLoad(): void {
+  if (process.env.COMFYUI_MCP_UPDATED_BY_BRIDGE === "1") return;
   void checkAndSelfUpdate()
     .then((res) => {
       switch (res.action) {
@@ -416,24 +422,19 @@ function isRemoteHttpsPod(u: string): boolean {
 async function main() {
   const cli = parseCliArgs(process.argv);
 
-  // `--help` / `-h`: print usage and exit BEFORE anything else. It must precede
-  // every other branch — including `setup` and `connect` — because a user who
-  // asks for help has by definition not decided what to run yet, and starting a
-  // server or writing a harness config in response to a help request is doing
-  // something they did not ask for. Exits 0: asking for help is not an error.
-  //
-  // stdout, not stderr: this is the requested output, and a user piping it to a
-  // pager or grep should get it on the stream that carries results.
-  if (cli.help) {
-    const { renderCliHelp } = await import("./transport/cli.js");
-    process.stdout.write(renderCliHelp());
-    return;
-  }
+  // `--help` and `--version` never get here: index.ts answers them before it loads this file.
 
   if (cli.controlStdio && (!cli.panelOrchestrator || cli.transport !== "stdio" ||
       cli.launcherAction !== undefined || cli.setupAgent !== undefined || process.argv[2] === "civitai")) {
     process.stderr.write("--control-stdio requires connect or --panel-orchestrator without another transport or command.\n");
     process.exitCode = 2;
+    return;
+  }
+
+  // `agents`: what the desktop app lists before anything is running.
+  if (process.argv[2] === "agents") {
+    const { listAgents } = await import("./orchestrator/list-agents.js");
+    process.stdout.write(JSON.stringify(await listAgents()) + "\n");
     return;
   }
 

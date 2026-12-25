@@ -17,6 +17,7 @@
 // the bridge port the orchestrator owns.
 
 import { SHARED_SESSION_SCOPE, backendOfAgentKey } from "../services/session-scope.js";
+import { PackageIncompleteError } from "../services/package-files.js";
 import type {
   Options,
   ModelInfo,
@@ -43,7 +44,9 @@ import type { SessionStore } from "./session-store.js";
 import type { AgentBackend, AgentEvent, AssistantUsage, NeutralTurn } from "./agent-backend.js";
 import { type AudioRef, dedupeAudioRefs, noAudioPartText } from "./audio-attachment.js";
 import { runErrorNotice } from "./cli-remedy.js";
+import { stoppedMidActionSay } from "./start-failure-notice.js";
 import { recoveredRun, recoverySummary, type RecoveredRun, type RecoveryFrame } from "./recovered-run-summary.js";
+import { parseClaudeModel } from "./model-defaults.js";
 import { runCompletionDirective } from "./todo-state.js";
 import { retargetIsWorthNudging, staleTargetNudge } from "./retarget-nudge.js";
 import {
@@ -298,6 +301,12 @@ export interface QueueItem {
    *  crash re-queue. */
   completionOnly?: boolean;
   recovery?: RecoveredRun;
+  /** The user wrote it, so it is either answered or shown as unanswered. */
+  fromUser?: true;
+  /** What the user typed, without the notes the orchestrator puts around it. */
+  said?: string;
+  /** Already sent a second time because the session that had it ended. There is no third time. */
+  resent?: true;
   /** #1489 — this item is an injected RUN-ERROR notice. Marked so a burst of them
    *  coalesces into one turn instead of nesting: each `injectRunError` used to
    *  interrupt the live turn and RE-QUEUE it, and after the first error that live turn
@@ -388,6 +397,13 @@ export interface PanelAgentDeps {
    *  bounds that cycle. `carried` false/absent means a teardown handed them back
    *  and NOBODY read them, which must never count toward that bound. */
   onEventUndelivered?: (tabId: string, tokens: string[], opts?: { carried?: boolean }) => void;
+  /** The turn failed after it had begun an action. The message is not sent again by itself. */
+  onStoppedMidAction?: (tabId: string, error?: string) => void;
+  /** Two sessions ended while they worked on these messages, so they are not sent again. `said` holds
+   *  only what the user wrote. `fresh`: the next session starts without the old conversation. */
+  onMessageDropped?: (tabId: string, said: string[], opts: { error?: string; fresh: boolean }) => void;
+  /** True while an update replaces this package's files, when any start can fail. */
+  filesChanging?: () => boolean;
   /** In-process MCP server giving the agent LIVE control of this tab's graph. */
   panelServer?: McpSdkServerConfigWithInstance;
   /**
@@ -440,6 +456,8 @@ export class PanelAgent {
    *  on a clean turn result (nothing to re-queue) and on stall/rewind (abandoned on
    *  purpose). Null whenever no turn is in flight. */
   private inFlight: InFlightTurn | null = null;
+  /** Number of the current session start. A channel from an earlier start must not touch the queue. */
+  private run = 0;
   /** Run-completion journal tokens carried by the turn currently in flight
    *  (#468). Acked when that turn's `result` lands; handed back to the journal
    *  when the turn is abandoned (stall watchdog) or the agent is stopped. */
@@ -458,6 +476,14 @@ export class PanelAgent {
    * the settle bound. One event is proof of receipt. Reset at each dispatch.
    */
   private turnProducedEvents = false;
+  /** Text or a tool call came back for the turn. Thinking alone isn't an answer. */
+  private turnAnswered = false;
+  /** The turn began a tool call, so running it again could do the same thing twice. */
+  private turnToolStarted = false;
+  /** The user has been told so. Once per turn. */
+  private midActionTold = false;
+  /** Turns in a row whose message was given up. */
+  private dropsInARow = 0;
   /** True while a turn is in flight (working→done). Lets the manager defer a
    *  session-restarting option change (effort) until the turn finishes, instead
    *  of interrupting and silently dropping the in-flight reply. */
@@ -588,10 +614,10 @@ export class PanelAgent {
   lastStatus: UsageStatus | null = null;
   /** Set true when start()'s bounded self-restart loop GAVE UP (the session kept
    *  dropping immediately) — as opposed to an intentional stop(). The manager
-   *  reads this to distinguish a fatal "agent backend is dead" settle (which must
-   *  bubble up so the orchestrator can self-exit + let the pack respawn a clean
-   *  one) from an ordinary retire. */
+   *  reads this to tell a failed session from an ordinary retire. */
   gaveUp = false;
+  /** The backend's last error, for the message when it gives up. */
+  lastError: string | null = null;
 
   constructor(tabId: string, deps: PanelAgentDeps, backend?: AgentBackend) {
     this.tabId = tabId;
@@ -648,6 +674,9 @@ export class PanelAgent {
        *  after its token has been replayed elsewhere — one completion, two turns. */
       completionOnly?: boolean;
       recovery?: RecoveredRun;
+      fromUser?: true;
+      said?: string;
+      resent?: true;
     },
   ): void {
     if (opts?.title) this.title = opts.title;
@@ -658,6 +687,9 @@ export class PanelAgent {
       mid: opts?.mid,
       ...(opts?.completionOnly ? { completionOnly: true } : {}),
       ...(opts?.recovery ? { recovery: opts.recovery } : {}),
+      ...(opts?.fromUser ? { fromUser: true as const } : {}),
+      ...(opts?.said ? { said: opts.said } : {}),
+      ...(opts?.resent ? { resent: true as const } : {}),
       ...(opts?.eventTokens?.length ? { eventTokens: [...opts.eventTokens] } : {}),
     });
     const wake = this.waiting;
@@ -1393,7 +1425,7 @@ export class PanelAgent {
   }
 
   /** Switch the model live (the SDK applies it to the next turn). */
-  async setModel(model: string): Promise<void> {
+  async setModel(model: string): Promise<void | "restart"> {
     if (model === this.model) return;
     this.model = model;
     // Drop the outgoing model's cached context window (#543). The new model may
@@ -1404,7 +1436,7 @@ export class PanelAgent {
     this.contextWindow = 0;
     try {
       // setModel is live: no session restart, the next turn uses it.
-      await this.backend.setModel?.(model);
+      if (await this.backend.setModel?.(model) === "restart") return "restart";
       logger.info(`[panel-agent ${this.short()}] model → ${model}`);
     } catch (err) {
       logger.debug(`[panel-agent ${this.short()}] setModel: ${msgOf(err)}`);
@@ -1447,6 +1479,17 @@ export class PanelAgent {
     const items = this.queue;
     this.queue = [];
     return items;
+  }
+
+  /** Take back the user's messages that got no answer: the turn at work, unless text or a tool call
+   *  came back for it, then the queue. Injected events stay; stop() returns them to the journal.
+   *  With `mine` the agent goes on for other tabs, so its turn is left alone. */
+  takeUnread(mine?: (mid: string | undefined) => boolean): Array<QueueItem> {
+    const turn = mine || this.turnAnswered ? [] : (this.takeInFlight()?.items ?? []);
+    const wanted = (it: QueueItem) => it.fromUser === true && (!mine || mine(it.mid));
+    const queued = this.queue.filter(wanted);
+    this.queue = this.queue.filter((it) => !wanted(it));
+    return [...turn.filter(wanted), ...queued];
   }
 
   get currentModel(): string {
@@ -1650,13 +1693,25 @@ export class PanelAgent {
     w?.();
   }
 
+  /** End the channel of a session that is over. Left waiting, it would take the next message off the
+   *  queue and report it as seen, although nobody reads from it any more. */
+  private endChannel(): void {
+    this.run += 1;
+    const wake = this.waiting;
+    this.waiting = null;
+    wake?.();
+    const turn = this.turnWaiter;
+    this.turnWaiter = null;
+    turn?.();
+  }
+
   // Adjacent WebSocket frames arrive on different turns of the event loop.
   // Wait for a short quiet period only for history. A user message or live
   // result wakes this same waiter immediately. Never wait indefinitely on a
   // busy connection, and do not remove items from the revocable queue here.
-  private async collectRecoveredRuns(): Promise<void> {
+  private async collectRecoveredRuns(live: () => boolean): Promise<void> {
     const deadline = Date.now() + 1200;
-    while (!this.closed && this.queue.length && this.queue.every((item) => item.recovery)) {
+    while (live() && this.queue.length && this.queue.every((item) => item.recovery)) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) return;
       const more = await new Promise<boolean>((resolve) => {
@@ -1680,8 +1735,9 @@ export class PanelAgent {
   // ONE batch is released per turn (counter gate) so the backend can't read ahead.
   // Yields PROVIDER-NEUTRAL turns ({text, images}); the backend shapes them into
   // its native user message (Claude resolves the image refs to inline blocks).
-  private async *channel(): AsyncGenerator<NeutralTurn> {
-    while (!this.closed) {
+  private async *channel(run: number): AsyncGenerator<NeutralTurn> {
+    const live = () => !this.closed && this.run === run;
+    while (live()) {
       if (this.queue.length === 0) {
         // Idle & settled (we only reach here after the prior turn's gate opened):
         // reset the counters to 0. Keeps them small and SELF-HEALS any drift a
@@ -1692,9 +1748,9 @@ export class PanelAgent {
           this.waiting = resolve;
         });
       }
-      if (this.closed) return;
-      if (this.queue[0]?.recovery) await this.collectRecoveredRuns();
-      if (this.closed) return;
+      if (!live()) return;
+      if (this.queue[0]?.recovery) await this.collectRecoveredRuns(live);
+      if (!live()) return;
       // Drain the WHOLE queue into ONE turn — rapid-fire follow-ups are handled
       // together (I see them all and reply once) rather than one-per-turn. Each
       // message is now actually being taken off the queue: fire onSeen for every
@@ -1855,6 +1911,9 @@ export class PanelAgent {
       this.currentTurnMarker += 1;
       this.turnEventTokensMarker = this.currentTurnMarker;
       this.turnProducedEvents = false; // no proof of receipt yet (#468)
+      this.turnAnswered = false;
+      this.turnToolStarted = false;
+      this.midActionTold = false;
       // Mark the turn in flight AT DISPATCH (not on the first event). Without this
       // the watchdog's `busy` guard would be false for the exact zero-event freeze
       // it's meant to catch, so onTurnStalled() would no-op. (handleEvent's later
@@ -1884,7 +1943,7 @@ export class PanelAgent {
       // Hold the next batch until THIS turn completes. Race-free: if the result
       // already fired (completedTurns caught up) we don't park at all, so the
       // channel can never deadlock and strand later messages.
-      while (!this.closed && this.completedTurns < this.yieldedTurns) {
+      while (live() && this.completedTurns < this.yieldedTurns) {
         await new Promise<void>((resolve) => {
           this.turnWaiter = resolve;
         });
@@ -1925,6 +1984,9 @@ export class PanelAgent {
       // Set below if the backend fails because the resume target is gone; keeps a
       // recoverable resume-miss from counting toward the give-up threshold.
       let resumeMiss = false;
+      let crashed = false;
+      let error: string | undefined;
+      const run = ++this.run;
       // Fresh channel → reset the turn-gate counters so a restart/resume never
       // inherits a stale offset that would mis-gate the first batch. The backend's
       // turn-marker mint also restarts with the new run, so the mirrored markers
@@ -1948,7 +2010,7 @@ export class PanelAgent {
         // Drive the injected backend: it builds the provider session (resume/fork),
         // shapes the neutral channel into native turns, and yields canonical events.
         for await (const ev of this.backend.run({
-          channel: this.channel(),
+          channel: this.channel(run),
           model: this.model,
           ...(this.effort ? { effort: this.effort } : {}),
           ...(resume ? { resume } : {}),
@@ -1975,8 +2037,10 @@ export class PanelAgent {
           // and hold unsent mail without a fresh session or a prompt replay.
           throw new Error(dshErrorMessage(err));
         }
+        crashed = true;
         const emsg = msgOf(err);
         logger.error(`[panel-agent ${this.short()}] stream error: ${emsg}`);
+        this.lastError = error = emsg;
         // A resume whose target session is unavailable — e.g. the orchestrator was
         // relaunched from a different cwd, the session transcript was pruned, or
         // another Codex client currently owns its writer — fails with "No
@@ -2005,29 +2069,45 @@ export class PanelAgent {
           resumeSessionId = undefined;
           resumeMiss = true;
         }
-        // SELF-HEAL: a crash mid-turn (the SDK process dying, e.g. code
-        // 4294967295) leaves the triggering message unprocessed. Resuming the
-        // session finds the turn already recorded as ended, so it produces empty
-        // "success" turns and the user's request is silently EATEN. Re-queue the
-        // in-flight message so the restarted/fresh session actually re-runs it.
-        // Idempotent enough: a duplicate render beats a lost request, and the
-        // quickRestarts give-up guard still bounds a message that crash-loops.
-        // Read through takeInFlight(): channel() assigns this.inFlight from
-        // another function, which control-flow analysis can't see, so a direct
-        // read here is narrowed to `null` by the `= null` at the top of the loop.
-        const interrupted = this.takeInFlight();
-        if (interrupted) {
-          // Its run-completion tokens (#468) ride the re-queued items, so they
-          // are acked when the RE-RUN turn ends — not left dangling on a turn
-          // whose session died. The ORIGINAL items go back, so a completion
-          // stays its own `completionOnly` item (never welded into user text).
-          this.turnEventTokens = [];
-          this.queue.unshift(...interrupted.items);
-          logger.warn(
-            `[panel-agent ${this.short()}] crash mid-turn — re-queued the interrupted message so it isn't lost`,
-          );
-        }
       }
+      // The session ended with a turn at work: by a crash, or without an error. Resuming finds that
+      // turn recorded as ended, so nobody would answer it.
+      // - It had begun a tool call: sending it again could do the same thing twice (a second render,
+      //   a second install). The user is told and decides. The model has read the run completions the
+      //   turn carried, so they are settled; replaying them could repeat the action too.
+      // - Otherwise it is sent again, once. A clean end counts only if nothing came back, and DSH never
+      //   gets a prompt twice. The ORIGINAL items go back with their completion tokens (#468), which are
+      //   acked when the re-run turn ends.
+      // - The second time it is given up and shown to the user. Kept, it would go out with the next
+      //   message and take that one down too.
+      const midAction = this.turnToolStarted;
+      const untouched = !this.turnProducedEvents && this.backend.id !== "dsh";
+      // takeInFlight(): channel() assigns inFlight from another function, so a direct read here is
+      // narrowed to `null` by the `= null` at the top of the loop.
+      const unfinished = midAction || crashed || untouched ? this.takeInFlight() : null;
+      const dropped: QueueItem[] = [];
+      if (unfinished) {
+        const tokensOf = (items: QueueItem[]) => items.flatMap((it) => it.eventTokens ?? []);
+        let settled: string[];
+        if (midAction) {
+          settled = tokensOf(unfinished.items);
+          this.ackEventTokens(settled);
+          logger.warn(`[panel-agent ${this.short()}] session ended after the turn had begun an action — not sending the message again`);
+        } else {
+          const again: QueueItem[] = [];
+          // Not the message's fault: a missing resume target, or npm replacing the program's files.
+          const excused = resumeMiss || this.deps.filesChanging?.() === true;
+          for (const it of unfinished.items) (it.resent && !excused ? dropped : again).push(it);
+          if (!excused) for (const it of again) it.resent = true;
+          this.queue.unshift(...again);
+          settled = tokensOf(again);
+          logger.warn(`[panel-agent ${this.short()}] session ended before a message was done — sending ${again.length} again, giving up ${dropped.length}`);
+        }
+        // What stays was carried by a message given up, or joined the turn while it ran: nothing
+        // proves the model read that, so it goes back to its journal below.
+        this.turnEventTokens = this.turnEventTokens.filter((t) => !settled.includes(t));
+      }
+      this.endChannel();
       // Session ended (cleanly or via error) — disarm any armed watchdog AND the
       // interrupt-release fallback so a stale timer from the dead session can't fire
       // into the restarted one (the restart resets the gate counters to 0, so a
@@ -2040,7 +2120,8 @@ export class PanelAgent {
       // replays them instead of the completion dying with the dead session
       // (#468). No-op after a clean result or the crash re-queue above.
       const strandedTokens = this.turnEventTokens;
-      const strandedWereReceived = this.turnProducedEvents;
+      // A completion that ended two sessions counts as received, so its replays are bounded.
+      const strandedWereReceived = this.turnProducedEvents || dropped.length > 0;
       this.turnEventTokens = [];
       // Same rule again: a session that DID receive this turn (it emitted marked
       // events) and then died without a terminal result is a bounded replay
@@ -2048,6 +2129,25 @@ export class PanelAgent {
       // must never count toward the settle bound.
       this.releaseEventTokens(strandedTokens, { carried: strandedWereReceived });
       if (this.closed) break;
+      if (unfinished && midAction) {
+        this.busy = false;
+        this.stoppedMidAction(error);
+        this.deps.onTurn?.(this.tabId, "done");
+      }
+      if (dropped.length) {
+        this.busy = false;
+        // The conversation itself can be what ends the session, since it holds the message by now.
+        const fresh = ++this.dropsInARow > 1;
+        if (fresh) {
+          this.dropsInARow = 0;
+          this.sessionId = null;
+          resumeSessionId = undefined;
+        }
+        const said = dropped.filter((it) => it.fromUser).map((it) => it.said ?? it.text);
+        // A run completion goes back to its journal, so losing it here is no news. A new conversation is.
+        if (fresh || dropped.some((it) => !it.completionOnly)) this.deps.onMessageDropped?.(this.tabId, said, { error, fresh });
+        this.deps.onTurn?.(this.tabId, "done");
+      }
       // Session ended on its own — bound rapid failure loops so a persistently
       // broken SDK doesn't spin forever or black-hole each message.
       // A recoverable resume-miss (handled above by dropping the dead session) must
@@ -2056,12 +2156,7 @@ export class PanelAgent {
       if (quickRestarts >= 4) {
         logger.error(`[panel-agent ${this.short()}] session keeps ending immediately — giving up`);
         this.sessionId = null; // don't resume a session that won't stay up
-        // Flag the fatal give-up so the manager → orchestrator can self-exit and
-        // let the pack respawn a clean orchestrator (root-cause fix for the
-        // "bridge open but no panel agent responded" wedge: a live orchestrator
-        // serving a permanently-dead agent). We DON'T onSay the old "Disconnect →
-        // Connect" nudge here — the orchestrator is about to exit and the panel's
-        // sticky reconnect respawns automatically.
+        // The manager drops this agent and tells the user; the next message starts a new one.
         this.gaveUp = true;
         break;
       }
@@ -2071,6 +2166,14 @@ export class PanelAgent {
       await new Promise((r) => setTimeout(r, 250));
     }
     logger.info(`[panel-agent ${this.short()}] stopped`);
+  }
+
+  /** Running the task again is the user's choice now, so no text may invite them to just try again. */
+  private stoppedMidAction(error?: string): void {
+    if (this.midActionTold) return;
+    this.midActionTold = true;
+    if (this.deps.onStoppedMidAction) this.deps.onStoppedMidAction(this.tabId, error);
+    else this.deps.onSay(this.tabId, stoppedMidActionSay(this.model, "en", error));
   }
 
   /** (Re)arm the per-turn idle watchdog. Called on every event received while a
@@ -2131,7 +2234,8 @@ export class PanelAgent {
     const stalledTokens = this.turnEventTokens;
     this.turnEventTokens = [];
     this.releaseEventTokens(stalledTokens, { carried: this.turnProducedEvents });
-    if (!alreadyReported) {
+    if (!alreadyReported && this.turnToolStarted) this.stoppedMidAction();
+    else if (!alreadyReported) {
       this.deps.onSay(
         this.tabId,
         "⚠️ The agent stopped responding (the turn stalled with no activity). I've cleared it — please try again.",
@@ -2277,6 +2381,9 @@ export class PanelAgent {
     } else {
       this.turnProducedEvents = true; // nothing to compare against
     }
+    if ((ev.type === "assistant" && ev.text.trim() !== "") || ev.type === "tool_call" || (ev.type === "assistant_delta" && !ev.thinking)) {
+      this.turnAnswered = true;
+    }
     // Any event means the turn is alive — reset the idle watchdog. The `result`
     // case below disarms it entirely (turn ended). Placed before the switch so it
     // covers every event type without per-case bumps.
@@ -2366,6 +2473,7 @@ export class PanelAgent {
         this.busy = true;
         this.deps.onTurn?.(this.tabId, "working");
         if (ev.phase === "start") {
+          this.turnToolStarted = true;
           // Enter "tool busy": while a tool runs the app-server can be silent for
           // longer than the idle window, so onTurnStalled() defers rather than
           // trips (bounded by TOOL_BUSY_MAX_MS). Stamp the start of the run on the
@@ -2432,9 +2540,11 @@ export class PanelAgent {
           // model twice and bury the one actionable fact behind two prefixes, and
           // the generic tail would offer "check the terminal" for a condition the
           // terminal has nothing to add to.
-          this.deps.onSay(
+          const complete = ev.unverifiedCompletion || ev.outcomeUnknown || ev.rateLimit;
+          if (this.turnToolStarted && !complete) this.stoppedMidAction(detail);
+          else this.deps.onSay(
             this.tabId,
-            ev.unverifiedCompletion || ev.outcomeUnknown || ev.rateLimit
+            complete
               ? `⚠️ ${detail.replace(/^⚠️\s*/, "")}`
               : `⚠️ The ${this.model} turn failed: ${detail}\n\nNothing was lost — try again, switch models from the composer picker, or check the terminal running the orchestrator for more detail.`,
           );
@@ -2523,12 +2633,15 @@ export class PanelAgent {
         this.interruptRequested = false; // one result consumes the flag
         if ((ev.ok === false || /error/i.test(ev.subtype ?? "")) && !this.errorSurfaced && !wasInterrupted) {
           this.errorSurfaced = true;
-          this.deps.onSay(
+          if (this.turnToolStarted) this.stoppedMidAction(ev.subtype);
+          else this.deps.onSay(
             this.tabId,
             `⚠️ That turn failed (${ev.subtype ?? "error"}) without a reply. ` +
               `Nothing was lost — try again, switch models from the composer picker, or check the orchestrator terminal for detail.`,
           );
         }
+        if (ev.ok !== false) this.dropsInARow = 0;
+        this.turnToolStarted = false; // an error from here on is not about this turn's actions
         logger.info(
           `[panel-agent ${this.short()}] turn done (subtype=${ev.subtype})`,
         );
@@ -2623,19 +2736,11 @@ export interface PanelAgentManagerOptions {
    * down every other tab. When absent, the manager falls back to a generic
    * onSay notice (still per-tab, still no fatal escalation).
    */
-  onStartFailure?: (tabId: string, message: string) => void;
-  /**
-   * Fired when a tab's agent dies FATALLY: its bounded self-restart loop gave up
-   * (the session kept dropping immediately). This is the "agent backend is dead"
-   * signal: the orchestrator is alive and the bridge is up, but no agent will
-   * ever handshake. The orchestrator wires this to a clean self-exit so the panel
-   * pack's bridge-death → reclaim + sticky-reconnect path respawns a FRESH
-   * orchestrator, instead of leaving the user wedged on "bridge open but no panel
-   * agent responded". `reason` is a short human label for the log.
-   * NOTE (issue #250): plain start failures no longer route here — they are
-   * per-tab configuration errors handled by onStartFailure above.
-   */
-  onAgentFatal?: (tabId: string, reason: string) => void;
+  onStartFailure?: (tabId: string, message: string, updateIncomplete: boolean) => void;
+  /** npm may be replacing our files. Undefined when they are fine; otherwise settles once they are, or rejects. */
+  waitForFiles?: () => Promise<void> | undefined;
+  /** An agent is waiting for that. */
+  onWaitingForFiles?: (tabId: string) => void;
   /** #468 — a turn carrying these run-completion journal tokens ENDED, so the
    *  completions genuinely reached the agent. Forwarded verbatim from the agent. */
   /** #486 — `carrier` identifies the AGENT INSTANCE whose turn carried these
@@ -2646,6 +2751,11 @@ export interface PanelAgentManagerOptions {
    *  `carried` true = a turn ran with them and ended (the agent read the text,
    *  only the ack is unprovable) — the only cycle the journal bounds. */
   onEventUndelivered?: (tabId: string, tokens: string[], opts?: { carried?: boolean }) => void;
+  /** The turn failed after it had begun an action. The message is not sent again by itself. */
+  onStoppedMidAction?: (tabId: string, error?: string) => void;
+  /** Two sessions ended while they worked on these messages, so they are not sent again. `said` holds
+   *  only what the user wrote. `fresh`: the next session starts without the old conversation. */
+  onMessageDropped?: (tabId: string, said: string[], opts: { error?: string; fresh: boolean }) => void;
   /** #468 — a fresh agent is mapped and ready for this key. The orchestrator
    *  uses it to replay any journaled run completions the previous agent never
    *  delivered, so a completion survives the restart that lost it. */
@@ -2703,6 +2813,9 @@ export function tallyRestart(tally: McpEnvRestartTally, outcome: McpEnvRestartOu
   }
 }
 
+/** An agent that waits this long for an update says so in the chat. */
+const WAIT_NOTE_MS = 1500;
+
 /** Owns one PanelAgent per tab id, spawned lazily on the tab's first message. */
 export class PanelAgentManager {
   private agents = new Map<string, PanelAgent>();
@@ -2715,9 +2828,9 @@ export class PanelAgentManager {
    *  spawn on the same composite key re-delivers them, so nothing sent into the
    *  spawn → prepare()-reject window is silently dropped. */
   private heldMessages = new Map<string, Array<QueueItem>>();
-  /** Tabs whose effort changed mid-turn — the session restart is deferred to the
+  /** Tabs whose model or effort needs a fresh session — the session restart is deferred to the
    *  next idle moment so we never interrupt (and silently drop) a live reply. */
-  private pendingEffortRestart = new Set<string>();
+  private pendingOptionRestart = new Set<string>();
   /** Tabs awaiting a comfyui-MCP-env respawn (a tool secret was saved). Value is
    *  an optional nudge to enqueue after the resumed agent comes back (e.g. "retry
    *  the download"). Applied at the next idle so the saving turn finishes first. */
@@ -2756,6 +2869,27 @@ export class PanelAgentManager {
     return this.model;
   }
 
+  // Keep picker preferences as aliases. A running Claude Code process can
+  // still resolve "opus" to an earlier version after the CLI updates on disk.
+  // Send the SDK's current wire id to that process without restarting it.
+  private resolveModel = (_key: string, model: string): string => model;
+
+  updateClaudeAliases(
+    models: ReadonlyArray<Pick<ModelInfo, "value" | "resolvedModel">>,
+    isClaude: (key: string) => boolean,
+  ): void {
+    const aliases = new Map<string, string>();
+    for (const { value, resolvedModel } of models) {
+      // Only plain family aliases. Preserve context markers and custom ids.
+      if (resolvedModel && parseClaudeModel(resolvedModel)?.family === value) aliases.set(value, resolvedModel);
+    }
+    this.resolveModel = (key, model) => isClaude(key) ? aliases.get(model) ?? model : model;
+    for (const [key, agent] of this.agents) {
+      const choice = this.modelFor(key);
+      if (isClaude(key) && aliases.has(choice)) void agent.setModel(this.resolveModel(key, choice));
+    }
+  }
+
   /**
    * Move the SHARED default to `model`, e.g. the account's top-ranked Claude once
    * the supportedModels() probe answers.
@@ -2775,7 +2909,7 @@ export class PanelAgentManager {
     const switched: string[] = [];
     for (const [key, agent] of this.agents) {
       if (!isTarget(key) || this.modelByKey.has(key)) continue;
-      await agent.setModel(model);
+      await agent.setModel(this.resolveModel(key, model));
       switched.push(key);
     }
     return switched;
@@ -2821,7 +2955,7 @@ export class PanelAgentManager {
       systemAppend: this.opts.makeSystemAppend?.(tabId) ?? this.opts.systemAppend,
       // DSH selects from its own live provider/model catalog. A Claude
       // default is not a valid ACP route, especially on a resumed session.
-      model: backend?.id === "dsh" ? this.modelOverrideFor(tabId) ?? "" : this.modelFor(tabId),
+      model: backend?.id === "dsh" ? this.modelOverrideFor(tabId) ?? "" : this.resolveModel(tabId, this.modelFor(tabId)),
       effort: this.effortFor(tabId),
       onSay: this.opts.onSay,
       onStream: this.opts.onStream,
@@ -2860,6 +2994,13 @@ export class PanelAgentManager {
       onSeen: this.opts.onSeen,
       onEventDelivered: this.opts.onEventDelivered,
       onEventUndelivered: this.opts.onEventUndelivered,
+      onStoppedMidAction: this.opts.onStoppedMidAction,
+      onMessageDropped: this.opts.onMessageDropped,
+      filesChanging: () => {
+        const files = this.opts.waitForFiles?.();
+        files?.catch(() => {}); // the next start waits for it and reports it
+        return files !== undefined;
+      },
       panelServer: this.opts.makePanelServer?.(tabId),
       pluginPath: this.opts.pluginPath,
       isBlind: this.opts.isBlind,
@@ -3340,12 +3481,12 @@ export class PanelAgentManager {
   }
 
   private applyPendingRestarts(tabId: string): McpEnvRestartOutcome {
-    const wantEffort = this.pendingEffortRestart.has(tabId);
+    const wantOptions = this.pendingOptionRestart.has(tabId);
     const wantMcp = this.pendingMcpRestart.has(tabId);
-    if (!wantEffort && !wantMcp) return "no-agent";
+    if (!wantOptions && !wantMcp) return "no-agent";
     const agent = this.agents.get(tabId);
     if (!agent || agent.isStopped) {
-      this.pendingEffortRestart.delete(tabId);
+      this.pendingOptionRestart.delete(tabId);
       this.pendingMcpRestart.delete(tabId);
       this.pendingForkOnRestart.delete(tabId);
       this.pendingRetargetFrom.delete(tabId);
@@ -3411,13 +3552,13 @@ export class PanelAgentManager {
     else this.releaseOrphanWatch(tabId);
     const orphanNote = watched ? this.deferredRespawnOrphanNote(heldMs) : null;
     const finalNudge = orphanNote ? [nudge, orphanNote].filter(Boolean).join("\n\n") : nudge;
-    this.pendingEffortRestart.delete(tabId);
+    this.pendingOptionRestart.delete(tabId);
     this.pendingMcpRestart.delete(tabId);
     this.pendingRetargetFrom.delete(tabId);
     const forkSession = this.pendingForkOnRestart.delete(tabId);
     const carried = this.restartAgentResume(tabId, agent, finalNudge, { forkSession });
     const reasons = [
-      wantEffort ? "effort" : null,
+      wantOptions ? "options" : null,
       wantMcp ? (forkSession ? "mcp-config" : "comfyui-mcp-env") : null,
     ]
       .filter(Boolean)
@@ -3477,6 +3618,9 @@ export class PanelAgentManager {
         // text would outlive its token.
         ...(item.completionOnly ? { completionOnly: true } : {}),
         ...(item.recovery ? { recovery: item.recovery } : {}),
+        ...(item.fromUser ? { fromUser: true as const } : {}),
+        ...(item.said ? { said: item.said } : {}),
+        ...(item.resent ? { resent: true as const } : {}),
         ...(item.eventTokens?.length ? { eventTokens: item.eventTokens } : {}),
       });
     }
@@ -3578,6 +3722,40 @@ export class PanelAgentManager {
     return true;
   }
 
+  /** The conversation a new agent for this key continues. */
+  private storedSession(key: string): string | undefined {
+    // Resume order: the orchestrator's OWN durable copy wins — it is the source
+    // of truth and the only survivor when the process was killed and respawned
+    // (a wedge restart). The panel's `hello.resume` is only a HINT, used when we
+    // have no record (e.g. a brand-new orchestrator whose disk was wiped while a
+    // panel still holds a session id). Making the panel authoritative is what
+    // caused the reconnect "flip-flop": a stale/duplicate panel claim could
+    // override the session the orchestrator is actually holding. The store is
+    // keyed per (tab, backend), so a provider switch finds no entry here and
+    // correctly starts fresh (the panel replays the transcript to seed it).
+    // #570 — the durable exact record wins ONLY when its OWNING identity matches this tab's
+    // current identity. A destination session collided-onto from another tab (the same wf:<path>
+    // or reused key) can carry a DIFFERENT owning identity than the tab connecting now; inheriting
+    // it would attach this tab to another tab's conversation. When the stored identity differs
+    // from the current one, IGNORE the durable record and fall back to the (validated) hint —
+    // this is the last-line guard behind the hello-handler choke point that resets such a record.
+    // Both-unknown (pre-`u` record or identity-less tab) fails OPEN, preserving prior behaviour.
+    const durable = this.opts.sessionStore?.get(key);
+    const durableIdentity = this.opts.sessionStore?.identityOf(key);
+    const currentIdentity = this.opts.identityForKey?.(key);
+    const durableOwnedByThisTab =
+      durable !== undefined &&
+      (durableIdentity === undefined ||
+        currentIdentity === undefined ||
+        durableIdentity === currentIdentity);
+    return durableOwnedByThisTab ? durable : undefined;
+  }
+
+  private keyOf(agent: PanelAgent): string | undefined {
+    for (const [key, a] of this.agents) if (a === agent) return key;
+    return undefined;
+  }
+
   private spawn(tabId: string, resume?: string, spawnOpts?: { forkSession?: boolean }): PanelAgent {
     const agent = this.makeAgent(tabId);
     if (spawnOpts?.forkSession) agent.requestForkOnResume();
@@ -3607,6 +3785,9 @@ export class PanelAgentManager {
           // held mail unmarked, making its text un-removable by a later detach.
           ...(item.completionOnly ? { completionOnly: true } : {}),
           ...(item.recovery ? { recovery: item.recovery } : {}),
+          ...(item.fromUser ? { fromUser: true as const } : {}),
+          ...(item.said ? { said: item.said } : {}),
+          ...(item.resent ? { resent: true as const } : {}),
           ...(item.eventTokens?.length ? { eventTokens: item.eventTokens } : {}),
         });
       }
@@ -3637,16 +3818,22 @@ export class PanelAgentManager {
       // stayed mapped under the new key forever: hasLiveAgent true, queue never
       // drained, no warning, tab wedged until reset. The failure must clean up
       // (and report onStartFailure for) whatever key CURRENTLY maps this agent.
-      let key: string | undefined;
-      for (const [k, a] of this.agents) {
-        if (a === agent) {
-          key = k;
-          break;
-        }
-      }
+      const key = this.keyOf(agent);
       if (key === undefined) return; // already replaced/dropped — nothing to settle
       const gaveUp = agent.gaveUp;
       this.agents.delete(key);
+      // It failed because npm took the files away. Start it again; that start waits for them.
+      const failed = (err || gaveUp) && !(err instanceof PackageIncompleteError);
+      const files = failed ? this.opts.waitForFiles?.() : undefined;
+      if (files) {
+        files.catch(() => {}); // the new start reports it
+        logger.warn(`[panel-agent ${key.slice(0, 8)}] failed while comfyui-mcp is being updated — starting it again after that`);
+        this.holdOrphanedMail(key, agent.takePending(), "a start during an update");
+        void agent.stop().catch(() => {});
+        // `resume` is from the first start. A chat that began new has a session by now.
+        if (this.heldMessages.has(key)) this.spawn(key, this.storedSession(key) ?? resume, spawnOpts);
+        return;
+      }
       if (err) {
         const m = msgOf(err);
         logger.error(`[panel-agent ${key.slice(0, 8)}] failed to start: ${m}`);
@@ -3667,7 +3854,7 @@ export class PanelAgentManager {
         // Report under the CURRENT key (not the spawn-time tabId) so the
         // orchestrator's composite-key → panel-tab split reaches the tab that
         // owns the agent NOW, even after a rebind (issue #255).
-        if (this.opts.onStartFailure) this.opts.onStartFailure(key, m);
+        if (this.opts.onStartFailure) this.opts.onStartFailure(key, m, err instanceof PackageIncompleteError);
         else this.opts.onSay(key, `⚠️ The panel agent could not start: ${m}`);
         // Insurance, not correctness: every current backend self-cleans when
         // prepare() throws, but that's per-backend convention — stop() makes
@@ -3685,11 +3872,26 @@ export class PanelAgentManager {
         // so anything left over is handed back.
         this.holdOrphanedMail(key, agent.takePending(), "an agent that gave up");
         void agent.stop().catch(() => {});
-        // Fatal signal: let the orchestrator self-exit + respawn.
-        this.opts.onAgentFatal?.(key, "agent session kept dropping (self-restart gave up)");
+        // Only this conversation is affected. The whole bridge used to exit here, for a panel
+        // that started a new one. The panel can't do that any more, so everything was down.
+        const m = `it ended right after each of several starts${agent.lastError ? ` (${agent.lastError})` : ""}`;
+        if (this.opts.onStartFailure) this.opts.onStartFailure(key, m, false);
+        else this.opts.onSay(key, `⚠️ The panel agent could not start: ${m}`);
       }
     };
-    void agent.start(resume).then(
+    const files = this.opts.waitForFiles?.();
+    if (files) {
+      logger.info(`[panel-agent ${tabId.slice(0, 8)}] comfyui-mcp's files are changing — starting after that`);
+      // Not for a short check of files that are complete.
+      const note = setTimeout(() => {
+        const key = this.keyOf(agent);
+        if (key !== undefined && !agent.isStopped) this.opts.onWaitingForFiles?.(key);
+      }, WAIT_NOTE_MS);
+      const clear = () => clearTimeout(note);
+      files.then(clear, clear);
+    }
+    // Messages sent while it waits stay in the agent's queue.
+    void (files ? files.then(() => (agent.isStopped ? undefined : agent.start(resume))) : agent.start(resume)).then(
       () => settle(),
       (err) => settle(err),
     );
@@ -3783,9 +3985,9 @@ export class PanelAgentManager {
     // has()-based moves throughout (codex review): truthy checks dropped
     // legitimate null/undefined sentinels (e.g. restart-without-nudge, an
     // explicit effort-override clear).
-    if (this.pendingEffortRestart.has(oldKey)) {
-      this.pendingEffortRestart.delete(oldKey);
-      this.pendingEffortRestart.add(newKey);
+    if (this.pendingOptionRestart.has(oldKey)) {
+      this.pendingOptionRestart.delete(oldKey);
+      this.pendingOptionRestart.add(newKey);
     }
     if (this.pendingMcpRestart.has(oldKey)) {
       this.pendingMcpRestart.set(newKey, this.pendingMcpRestart.get(oldKey)!);
@@ -3823,7 +4025,7 @@ export class PanelAgentManager {
   send(
     tabId: string,
     text: string,
-    meta?: { title?: string; images?: ImageRef[]; audio?: AudioRef[]; mid?: string },
+    meta?: { title?: string; images?: ImageRef[]; audio?: AudioRef[]; mid?: string; fromUser?: true; said?: string },
   ): void {
     let agent = this.agents.get(tabId);
     if (agent?.isStopped) {
@@ -3831,35 +4033,11 @@ export class PanelAgentManager {
       agent = undefined;
     }
     if (!agent) {
-      // Resume order: the orchestrator's OWN durable copy wins — it is the source
-      // of truth and the only survivor when the process was killed and respawned
-      // (a wedge restart). The panel's `hello.resume` is only a HINT, used when we
-      // have no record (e.g. a brand-new orchestrator whose disk was wiped while a
-      // panel still holds a session id). Making the panel authoritative is what
-      // caused the reconnect "flip-flop": a stale/duplicate panel claim could
-      // override the session the orchestrator is actually holding. The store is
-      // keyed per (tab, backend), so a provider switch finds no entry here and
-      // correctly starts fresh (the panel replays the transcript to seed it).
-      // #570 — the durable exact record wins ONLY when its OWNING identity matches this tab's
-      // current identity. A destination session collided-onto from another tab (the same wf:<path>
-      // or reused key) can carry a DIFFERENT owning identity than the tab connecting now; inheriting
-      // it would attach this tab to another tab's conversation. When the stored identity differs
-      // from the current one, IGNORE the durable record and fall back to the (validated) hint —
-      // this is the last-line guard behind the hello-handler choke point that resets such a record.
-      // Both-unknown (pre-`u` record or identity-less tab) fails OPEN, preserving prior behaviour.
-      const durable = this.opts.sessionStore?.get(tabId);
-      const durableIdentity = this.opts.sessionStore?.identityOf(tabId);
-      const currentIdentity = this.opts.identityForKey?.(tabId);
-      const durableOwnedByThisTab =
-        durable !== undefined &&
-        (durableIdentity === undefined ||
-          currentIdentity === undefined ||
-          durableIdentity === currentIdentity);
-      const resume = (durableOwnedByThisTab ? durable : undefined) ?? this.pendingResume.get(tabId);
+      const resume = this.storedSession(tabId) ?? this.pendingResume.get(tabId);
       this.pendingResume.delete(tabId);
       agent = this.spawn(tabId, resume);
     }
-    agent.send(text, { title: meta?.title, images: meta?.images, audio: meta?.audio, mid: meta?.mid });
+    agent.send(text, { title: meta?.title, images: meta?.images, audio: meta?.audio, mid: meta?.mid, fromUser: meta?.fromUser, said: meta?.said });
   }
 
   /**
@@ -3899,17 +4077,15 @@ export class PanelAgentManager {
 
     const agent = this.agents.get(tabId);
     if (agent) {
-      // Apply a model change live regardless of the effort path (so a deferred
-      // effort restart doesn't hold up the model switch).
-      if (typeof next.model === "string" && next.model) {
-        await agent.setModel(next.model);
-      }
-      if (effortChanged) {
+      // Apply live when possible. If the old CLI cannot use a model offered
+      // by the new picker, resume once at idle, coalescing any effort change.
+      const modelRestart = next.model && await agent.setModel(this.resolveModel(tabId, next.model)) === "restart";
+      if (effortChanged || modelRestart) {
         // Mark the restart pending, then let the COALESCING applier decide: if the
         // agent is idle it restarts now (folding in any pending comfyui-MCP-env
         // respawn + its nudge as a single replacement); if mid-turn it defers to
         // the next turn-done. This guarantees the agent is never restarted twice.
-        this.pendingEffortRestart.add(tabId);
+        this.pendingOptionRestart.add(tabId);
         const busy = agent.isBusy || agent.hasPending;
         this.applyPendingRestarts(tabId);
         if (busy) {
@@ -3922,7 +4098,7 @@ export class PanelAgentManager {
 
     if (changes.length) {
       logger.info(
-        `[panel-orchestrator] tab ${tabId.slice(0, 8)} options: ${changes.join(" ")}${deferred ? " (effort restart deferred to idle)" : ""}`,
+        `[panel-orchestrator] tab ${tabId.slice(0, 8)} options: ${changes.join(" ")}${deferred ? " (options restart deferred to idle)" : ""}`,
       );
     }
     return { model: this.modelFor(tabId), effort: this.effortFor(tabId), restarted, deferred };
@@ -4073,7 +4249,7 @@ export class PanelAgentManager {
     // (resume_session calls reset() then setResume() with the chosen id, so the
     // historical session is re-armed right after and re-persisted on next onSession.)
     const durableCleared = this.opts.sessionStore ? this.opts.sessionStore.clear(agentKey) : true;
-    this.pendingEffortRestart.delete(agentKey); // a reset supersedes any deferred restart
+    this.pendingOptionRestart.delete(agentKey); // a reset supersedes any deferred restart
     this.pendingMcpRestart.delete(agentKey);
     this.pendingForkOnRestart.delete(agentKey);
     this.pendingRetargetFrom.delete(agentKey); // #1429 — nothing queued, nothing to classify
@@ -4126,6 +4302,18 @@ export class PanelAgentManager {
     );
   }
 
+  /** On a provider switch: take the user's messages that got no answer, held mail first, so the user
+   *  can be told. retire() alone would drop the agent's queue without a word. `mine` limits it to one
+   *  tab's messages, for an agent that other tabs still use. Returns their mids. */
+  takeUnread(key: string, mine?: (mid: string | undefined) => boolean): Array<string | undefined> {
+    const wanted = (it: QueueItem) => it.fromUser === true && (!mine || mine(it.mid));
+    const held = this.heldMessages.get(key) ?? [];
+    const rest = held.filter((it) => !wanted(it));
+    if (rest.length) this.heldMessages.set(key, rest);
+    else this.heldMessages.delete(key);
+    return [...held.filter(wanted), ...(this.agents.get(key)?.takeUnread(mine) ?? [])].map((it) => it.mid);
+  }
+
   /** Interrupt a tab's live agent. Returns whether a live agent actually TOOK the
    *  interrupt — an interrupt addressed to a key with no agent is a silent no-op that
    *  arms NO recovery at all (no turn gate is held, no release fallback is scheduled),
@@ -4146,7 +4334,7 @@ export class PanelAgentManager {
   }
 
   async stopAll(reportFailure = false): Promise<void> {
-    this.pendingEffortRestart.clear();
+    this.pendingOptionRestart.clear();
     this.pendingMcpRestart.clear();
     this.pendingForkOnRestart.clear();
     // #1567 — no restart is owed any more, so nothing may be held for one. The poll timer is
@@ -4212,6 +4400,11 @@ export class PanelAgentManager {
       if (a.isBusy || a.hasPending) return false;
     }
     return !this.hasHeldMail();
+  }
+
+  /** No agent works or has a message to work on. Held mail doesn't count: it waits for the user. */
+  agentsIdle(): boolean {
+    return [...this.agents.values()].every((a) => !a.isBusy && !a.hasPending);
   }
 
   get defaults(): { model: string; effort?: Effort } {

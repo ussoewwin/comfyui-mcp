@@ -13,6 +13,7 @@
 // spawn on the same key re-delivers it — NO silent drop.
 
 import { describe, expect, it, beforeAll } from "vitest";
+import { StopAdmission, createGuardedStop } from "../../orchestrator/stop-control.js";
 import type {
   AgentBackend,
   AgentEvent,
@@ -119,7 +120,6 @@ class HealthyBackend implements AgentBackend {
 interface Recorded {
   says: Array<{ tab: string; text: string }>;
   startFailures: Array<{ tab: string; message: string }>;
-  fatals: Array<{ tab: string; reason: string }>;
   seen: Array<{ tab: string; mid: string }>;
 }
 
@@ -127,7 +127,7 @@ function makeManager(makeBackend: (key: string) => AgentBackend | undefined): {
   manager: InstanceType<typeof PanelAgentManager>;
   rec: Recorded;
 } {
-  const rec: Recorded = { says: [], startFailures: [], fatals: [], seen: [] };
+  const rec: Recorded = { says: [], startFailures: [], seen: [] };
   const manager = new PanelAgentManager({
     mcpServers: {},
     systemAppend: "",
@@ -137,7 +137,6 @@ function makeManager(makeBackend: (key: string) => AgentBackend | undefined): {
     onSeen: (tab: string, mid: string) => rec.seen.push({ tab, mid }),
     makeBackend,
     onStartFailure: (tab: string, message: string) => rec.startFailures.push({ tab, message }),
-    onAgentFatal: (tab: string, reason: string) => rec.fatals.push({ tab, reason }),
   } as never);
   return { manager, rec };
 }
@@ -180,8 +179,6 @@ describe("rebind during a failing start (issue #255)", () => {
     // …the slot is CLEANED under both keys (not wedged, hasLiveAgent honest)…
     expect(manager.hasLiveAgent(newKey)).toBe(false);
     expect(manager.hasLiveAgent(oldKey)).toBe(false);
-    // …and nothing escalated to the process-fatal path.
-    expect(rec.fatals).toHaveLength(0);
 
     // The tab stays RECOVERABLE under its new key: fix the key, resend, works —
     // and the message queued into the doomed start is re-delivered first (#256).
@@ -386,5 +383,31 @@ describe("isTurnActive — the held-during-gen spinner-clear guard (#260 review,
     await waitFor(() => !manager.isTurnActive(key), 5000);
 
     await manager.stopAll();
+  });
+});
+
+describe("a stop from the owning process while an agent writes a reply", () => {
+  it("is refused until the reply is done, and the reply is not interrupted", async () => {
+    const backend = new HoldingTurnBackend();
+    const { manager } = makeManager(() => backend);
+    const admission = new StopAdmission();
+    let stopped = 0;
+    const stop = createGuardedStop({
+      admission,
+      blockers: () => (manager.allIdle() ? [] : ["agent_busy"]),
+      targetGeneration: () => 1,
+      queue: async () => ({ queue_running: [], queue_pending: [] }), // ComfyUI itself is idle
+      teardown: async () => void (stopped += 1),
+    });
+    manager.send("tab-reply", "write something long");
+    await waitFor(() => backend.turnStarted);
+    expect(await stop()).toEqual({ status: "refused", reasons: ["agent_busy"] });
+    expect(admission.stopping).toBe(false);
+    expect(manager.isTurnActive("tab-reply")).toBe(true);
+
+    backend.release();
+    await waitFor(() => manager.allIdle());
+    expect(await stop()).toEqual({ status: "stopped" });
+    expect(stopped).toBe(1);
   });
 });

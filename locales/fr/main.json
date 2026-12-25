@@ -45,6 +45,7 @@
     "help_full": "enregistrer l'ensemble complet des outils directs",
     "help_full_reference": "Référence complète : {url}",
     "help_help": "afficher cette aide et quitter",
+    "help_version": "afficher la version et quitter",
     "help_host": "hôte d'écoute HTTP",
     "help_http": "transport streamable-HTTP",
     "help_insecure_bridge": "autoriser un pont de panneau non authentifié",
@@ -175,7 +176,6 @@
     "blind_off": "Mode aveugle DÉSACTIVÉ — les outils d'image de l'agent renvoient de nouveau les pixels (effectif après le tour en cours).",
     "blind_on": "Mode aveugle ACTIVÉ — les outils d'image de l'agent ne renvoient plus les pixels (effectif après le tour en cours ; la session reprend automatiquement).",
     "custom_no_base_url": "Aucun point de terminaison configuré — indiquez l'URL de base dans Paramètres → Point de terminaison personnalisé (avec le /v1, par exemple http://192.168.1.20:8000/v1 pour vLLM, ou l'URL compatible OpenAI d'un fournisseur hébergé), plus « Définir la clé API… » si le serveur en exige une. Les deux s'appliquent immédiatement — reconnectez-vous ensuite.",
-    "dsh_file_references": "DSH utilisera des références de fichiers pour les pièces jointes sans aperçu ({count}).",
     "degraded": {
       "antigravity": "L'agent d'arrière-plan ne répond pas — le CLI Antigravity n'a pas pu répondre à `agy models`. Installez-le depuis https://antigravity.google, lancez `agy` une fois et terminez la connexion Google, puis Déconnecter → Connecter pour réessayer.",
       "atlascloud": "L'agent d'arrière-plan ne répond pas — Atlas Cloud n'a pas pu démarrer. Définissez ATLASCLOUD_API_KEY, puis Déconnecter → Connecter pour réessayer.",
@@ -195,18 +195,49 @@
       "minimax": "L'agent d'arrière-plan ne répond pas — MiniMax n'a pas pu démarrer. Définissez MINIMAX_API_KEY depuis platform.minimax.io, puis Déconnecter → Connecter pour réessayer.",
       "moonshot": "L'agent d'arrière-plan ne répond pas — Moonshot (Kimi K3) n'a pas pu démarrer. Définissez MOONSHOT_API_KEY depuis platform.kimi.ai, puis Déconnecter → Connecter pour réessayer.",
       "ollama": "L'agent d'arrière-plan ne répond pas — Ollama est injoignable. Lancez-le avec `ollama serve` et récupérez notre modèle affiné (`ollama pull artokun/gemma4-comfyui-mcp:e4b` — gemma4 entraîné sur la suite d'outils comfyui-mcp, le meilleur modèle local de l'arène ; `:12b` pour environ 8 Go de VRAM), puis Déconnecter → Connecter pour réessayer.",
+      "ollama_no_model": "Ollama est lancé, mais n'a encore aucun modèle. Exécutez `ollama pull artokun/gemma4-comfyui-mcp:e4b` dans un terminal (`:12b` pour environ 8 Go de VRAM), puis Déconnecter → Connecter pour réessayer.",
       "pi": "L'agent d'arrière-plan ne répond pas — le CLI pi n'a pas pu exécuter `pi --list-models`. Installez-le depuis https://pi.dev (`curl -fsSL https://pi.dev/install.sh | sh`), configurez un fournisseur (définissez une clé API de fournisseur ou lancez `pi` une fois puis `/login`), puis Déconnecter → Connecter pour réessayer.",
       "qwen": "L'agent d'arrière-plan ne répond pas — le CLI Qwen Code n'a pas pu démarrer. Assurez-vous que Qwen Code est installé (npm i -g @qwen-code/qwen-code) et connecté (lancez `qwen` une fois et terminez /auth, ou définissez DASHSCOPE_API_KEY), puis Déconnecter → Connecter pour réessayer."
     },
+    "dsh_file_references": "DSH utilisera des références de fichiers pour les pièces jointes sans aperçu ({count}).",
     "llamacpp_no_jinja": "Votre llama-server tourne SANS `--jinja`, donc l'appel d'outils est désactivé — toute action de l'agent échouerait. Relancez-le avec la prise en charge des outils : `llama-server -m <model>.gguf --jinja -c 16384` (les builds récents activent jinja par défaut, les plus anciens ont besoin de l'option), puis Déconnecter → Connecter.",
     "llamacpp_small_context": "Le contexte de votre llama-server est de {tokens} jetons (option de lancement -c). La charge utile des outils de l'agent en demande au moins 16384 — en dessous, les tours longs sont tronqués silencieusement. Envisagez de relancer avec `-c 16384` ou plus.",
     "local_agent_resumed": "Rendu terminé — l'agent local est de retour. Je réponds maintenant à votre message en attente.",
+    "local_model": {
+      "cloud_only": "Ollama n'a que des modèles cloud : {models}. Ils envoient votre conversation aux serveurs d'Ollama, aucun n'est donc choisi à votre place. Choisissez-en un dans le menu des modèles, ou exécutez `ollama pull artokun/gemma4-comfyui-mcp:e4b` dans un terminal pour un modèle local, puis Déconnecter → Connecter.",
+      "default_missing": "{model} n'est pas installé dans Ollama, j'utilise donc {used}. Vous pouvez en choisir un autre dans le menu des modèles.",
+      "lmstudio_none": "LM Studio est lancé, mais ne propose aucun modèle de chat. Cherchez artokun/gemma4-comfyui-mcp dans LM Studio, téléchargez-le et chargez-le, puis Déconnecter → Connecter.",
+      "missing": "Le modèle que vous avez choisi, {model}, n'est pas disponible dans {server}. Choisissez-en un autre dans le menu des modèles : {models}. Pour garder {model}, installez-le dans {server}, puis Déconnecter → Connecter.",
+      "no_tools": "Aucun des modèles installés dans Ollama ne sait utiliser d'outils, l'agent ne peut donc pas travailler avec eux : {models}. Exécutez `ollama pull artokun/gemma4-comfyui-mcp:e4b` dans un terminal, puis Déconnecter → Connecter."
+    },
+    "message_dropped": "L'agent {provider} s'est arrêté deux fois de façon inattendue sur le message ci-dessous. Il ne lui est pas renvoyé, même avec votre prochain message. Vous pouvez continuer à écrire ici. Si vous avez encore besoin d'une réponse, renvoyez-le. Si l'agent s'arrête encore, formulez le message autrement ou retirez ses pièces jointes.",
+    "message_dropped_fresh": "L'agent commence aussi une nouvelle conversation, car l'ancienne le faisait s'arrêter. Il ne sait plus ce qui a été dit ici auparavant.",
+    "message_dropped_notice": "L'agent {provider} s'est arrêté deux fois de façon inattendue sur une notification que le panneau lui avait envoyée de lui-même, par exemple à propos d'une exécution terminée. Vous pouvez continuer à écrire ici.",
     "message_queued_during_render": "Un rendu est en cours, j'ai donc mis votre message en file d'attente pour laisser le GPU tranquille. Je réponds dès qu'il se termine.",
     "message_queued_opt_out": "Si vous préférez discuter pendant les rendus, définissez COMFYUI_MCP_PAUSE_LOCAL_ON_GEN=0 dans ~/.comfyui-mcp/.env puis redémarrez — le modèle local et ComfyUI se partageront alors le GPU, ce qui peut ralentir un rendu ou le faire manquer de VRAM.",
     "new_chat_durable_clear_failed": "Nouvelle conversation démarrée, mais la session enregistrée de la conversation précédente n'a pas pu être supprimée du disque (échec d'écriture — système de fichiers plein ou verrouillé ?). Si l'orchestrateur redémarre avant le premier échange de cette conversation, l'ANCIENNE conversation risque de reprendre ; démarrez alors une nouvelle conversation.",
     "oauth_signin_failed": "Échec de la connexion à {provider} : {message}",
     "openrouter_no_key": "OpenRouter n'a aucune clé API — la connexion échouerait dès votre premier message. Définissez-la dans Paramètres → OpenRouter → « Définir la clé API… » (masquée, stockée par l'orchestrateur — effet immédiat, aucune reconnexion nécessaire), ou définissez la variable d'environnement OPENROUTER_API_KEY et redémarrez l'orchestrateur. Clés : https://openrouter.ai/keys",
     "options_change_failed": "Impossible de changer le modèle ou l'effort : {message}",
+    "panel_heal": {
+      "blocked": "⚠️ Ce panneau est trop ancien pour se connecter de façon sécurisée et le niveau de sécurité de ComfyUI Manager ne permet pas de le mettre à jour d'ici. La personne qui gère ce ComfyUI doit mettre à jour « {pack} » vers la version {version} ou plus récente, puis redémarrer ComfyUI. Rechargez ensuite cette page avec Ctrl+Maj+R (Cmd+Maj+R sur Mac).",
+      "checkout": "⚠️ Ce panneau est trop ancien pour se connecter de façon sécurisée et ComfyUI Manager ne peut pas le mettre à jour, car son dossier est une copie git avec sa propre branche ou ses propres modifications. Si vous utilisez git, laissez le dossier où il est, passez-le sur la branche main, faites un pull et redémarrez ComfyUI. Si git signale des modifications locales, exécutez d'abord `git stash`. Sinon : {move} Rechargez ensuite cette page avec Ctrl+Maj+R (Cmd+Maj+R sur Mac).",
+      "download": "⚠️ Ce panneau est trop ancien pour se connecter de façon sécurisée et ComfyUI Manager n'a pas pu télécharger la nouvelle version. Vérifiez que l'ordinateur qui exécute ComfyUI a accès à Internet. {install} Rechargez ensuite cette page avec Ctrl+Maj+R (Cmd+Maj+R sur Mac).",
+      "failed": "⚠️ Ce panneau est trop ancien pour se connecter de façon sécurisée et n'a pas pu être mis à jour automatiquement. {install} Rechargez ensuite cette page avec Ctrl+Maj+R (Cmd+Maj+R sur Mac).",
+      "forked": "⚠️ Ce panneau est trop ancien pour se connecter de façon sécurisée. C'est une copie modifiée, elle a donc été laissée telle quelle. Mettez votre copie à jour vers la version {version} du panneau ou une version plus récente, puis redémarrez ComfyUI. Ou, pour utiliser le panneau d'origine : {move} Rechargez ensuite cette page avec Ctrl+Maj+R (Cmd+Maj+R sur Mac).",
+      "git_copy": "Le dossier de ce panneau est une copie git. Si vous aviez modifié ses fichiers, ComfyUI Manager a peut-être mis vos modifications de côté. Si elles ne sont plus dans le dossier, regardez dans `git stash list`, dans les branches dont le nom commence par `backup_` et dans `git reflog`.",
+      "install": "Dans ComfyUI-Manager, cherchez « {pack} ». Cliquez sur le numéro de version sur sa carte, choisissez {version} ou plus récent (fiez-vous au numéro), faites défiler cette liste vers le bas et cliquez sur le bouton « Installer » qui s'y trouve. Redémarrez ensuite ComfyUI.",
+      "manual": "⚠️ Ce panneau est trop ancien pour se connecter de façon sécurisée et ComfyUI Manager ne peut pas le mettre à jour, car il n'a pas installé cette copie ou elle est endommagée. {move} Rechargez ensuite cette page avec Ctrl+Maj+R (Cmd+Maj+R sur Mac).",
+      "move": "Lisez ces étapes jusqu'au bout avant de commencer, car ce chat n'est pas disponible tant que le panneau est déplacé. Déplacez le dossier du panneau hors de custom_nodes, à un autre endroit. Le renommer dans custom_nodes ne suffit pas. Redémarrez ComfyUI. {install} Si la nouvelle version ne peut pas être installée, remettez le dossier à sa place et redémarrez ComfyUI : vous retrouvez l'état précédent.",
+      "reload": "Le panneau est à jour. Rechargez cette page ; si vous avez modifié votre workflow, enregistrez-le d'abord.",
+      "waiting": "Mise à jour du panneau Agent. En attente de ComfyUI Manager, cela peut prendre environ 3 minutes.",
+      "outdated": "⚠️ Ce panneau est trop ancien pour se connecter de façon sécurisée. ComfyUI Manager n'a pas autorisé la mise à jour du panneau, donc rien n'a été modifié. La personne qui gère ce ComfyUI doit d'abord mettre à jour ComfyUI, puis « {pack} » vers la version {version} ou plus récente, et redémarrer ComfyUI. Rechargez ensuite cette page avec Ctrl+Maj+R (Cmd+Maj+R sur Mac)."
+    },
+    "panel_refused": {
+      "nothing_changed": "ComfyUI Manager n'a pas autorisé la mise à jour du panneau, donc rien n'a été modifié.",
+      "git": "Arrêtez ComfyUI. Dans le dossier \"{folder}\", exécutez `git pull`. Si git indique que des fichiers seraient écrasés, ajoutez .disabled au nom du dossier et exécutez plutôt `git clone https://github.com/artokun/comfyui-mcp-panel` dans custom_nodes. Relancez ensuite ComfyUI.",
+      "registry": "Pour le mettre à jour vous-même, il vous faut Git. Arrêtez ComfyUI et déplacez le dossier \"{folder}\" hors de custom_nodes, à un autre endroit. Exécutez ensuite `git clone https://github.com/artokun/comfyui-mcp-panel` dans custom_nodes, puis relancez ComfyUI."
+    },
     "pi_no_credential": "pi n'a aucun identifiant de fournisseur utilisable — la connexion afficherait « prêt » puis échouerait à votre premier message. Configurez un fournisseur : définissez une clé API de fournisseur (par exemple OPENAI_API_KEY / CEREBRAS_API_KEY) et redémarrez l'orchestrateur, ou lancez `pi` une fois puis `/login` (enregistré dans ~/.pi/agent/auth.json), puis Déconnecter → Connecter. Si vous avez déjà fait l'un des deux, vérifiez que l'entrée est complète — un enregistrement ~/.pi/agent/auth.json sans `key`, un fournisseur models.json sans `apiKey`, ou GOOGLE_APPLICATION_CREDENTIALS pointant vers un fichier absent ne peuvent pas authentifier. https://pi.dev",
     "restart_lost": {
       "answers": "{count} réponse(s) données sur une carte de question ne sont jamais parvenues à l'agent : {answers}. Une réponse n'est pas un rendu — il n'existe AUCUN historique où la retrouver, et l'agent n'a aucun moyen de la récupérer une fois ce redémarrage terminé. Redonnez-lui votre choix (ou collez le texte ci-dessus) à son retour.",
@@ -223,6 +254,24 @@
       },
       "notice": "L'agent {backend} n'a pas pu démarrer : {message} — {hint}"
     },
-    "too_many_question_cards": "Trop de cartes de question sont ouvertes en même temps dans cet onglet : les plus anciennes n'acceptent plus de réponse — cliquer dessus ne fera rien. Répondez à la carte la plus récente, ou tapez simplement votre choix dans le chat et l'agent le prendra en compte."
+    "too_many_question_cards": "Trop de cartes de question sont ouvertes en même temps dans cet onglet : les plus anciennes n'acceptent plus de réponse — cliquer dessus ne fera rien. Répondez à la carte la plus récente, ou tapez simplement votre choix dans le chat et l'agent le prendra en compte.",
+    "update": {
+      "incomplete": "Une mise à jour de ComfyUI-MCP n'est pas terminée au bout d'une minute, l'agent n'a donc pas pu démarrer. Votre message est conservé et sera envoyé avec le prochain. Attendez un peu, puis écrivez de nouveau. Si cela persiste, réinstallez ComfyUI-MCP et redémarrez-le.",
+      "waiting": "Une mise à jour de ComfyUI-MCP est en cours d'installation. Votre message est conservé et sera envoyé dès qu'elle sera terminée, généralement en moins d'une minute."
+    },
+    "stopped_mid_action": "L'agent {provider} s'est arrêté de façon inattendue après avoir commencé une action. La tâche ne lui est pas renvoyée automatiquement, car l'action pourrait alors s'exécuter deux fois. Vérifiez ce qui a déjà été fait, par exemple sur le canevas et dans la file d'attente. Renvoyez ensuite votre message ou écrivez comment continuer.",
+    "switch": {
+      "unanswered": "Votre dernier message à {provider} est resté sans réponse, car le fournisseur a été changé avant. Vous le trouverez dans votre discussion avec {provider}. Renvoyez-le si vous voulez toujours une réponse."
+    },
+    "panel_update": {
+      "prepared": "Une mise à jour du panneau est prête. Redémarrez ComfyUI pour la terminer, puis rechargez cette page.",
+      "missed": "Un panneau plus récent est disponible, mais ComfyUI Manager ne l'a pas installé.",
+      "older": "ComfyUI Manager a installé une version plus ancienne du panneau : {version}.",
+      "copies": "Deux copies de ce panneau sont installées. Gardez custom_nodes/{own}. Fermez ComfyUI, renommez custom_nodes/{other} en {other}.disabled, puis relancez ComfyUI.",
+      "copies_unsure": "Ce panneau se trouve deux fois dans custom_nodes : {own} et {other}. Fermez ComfyUI. Si l'un des deux est un lien vers l'autre, renommez uniquement le lien ; sinon, renommez celui dont vous n'avez pas besoin. Ajoutez .disabled à la fin du nom, puis relancez ComfyUI.",
+      "outdated": "Un panneau plus récent est disponible, mais ComfyUI Manager ne peut pas l'installer, car ce ComfyUI est trop ancien. Mettez d'abord ComfyUI à jour, puis redémarrez-le.",
+      "gone": "ComfyUI Manager devait mettre à jour le panneau, et le dossier \"{folder}\" a maintenant disparu. Pour récupérer le panneau, il vous faut Git. Arrêtez ComfyUI, exécutez `git clone https://github.com/artokun/comfyui-mcp-panel` dans custom_nodes, puis relancez ComfyUI.",
+      "gone_off": "Le panneau n'est plus dans \"{folder}\", mais il en existe une copie désactivée. Pour utiliser cette copie, arrêtez ComfyUI, renommez \"{off}\" en \"{folder}\", puis relancez ComfyUI."
+    }
   }
 }

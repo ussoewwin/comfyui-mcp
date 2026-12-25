@@ -11,10 +11,13 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { lmstudioModelState, ollamaModelState, type LocalModelState } from "../services/local-model-choice.js";
+import { ollamaAddress } from "../services/ollama-address.js";
 import { kimiCodeAuthCandidates } from "../services/code-provider-auth.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { readOAuthStatus } from "../services/code-provider-auth.js";
+import { OPENAI_KEY_PROVIDER_IDS } from "../services/openai-provider-registry.js";
 import { resolveAgyBin } from "./antigravity-backend.js";
 import { resolvePiLaunch } from "./pi-backend.js";
 import { discoverDsh } from "./dsh-discovery.js";
@@ -44,6 +47,9 @@ export type BackendReadiness = {
    *  historical install/config semantics; `available` means usable right now.
    *  Optional so older panel/orchestrator pairs remain wire-compatible. */
   available?: boolean;
+  /** The local server runs, but the model it would be asked for isn't there, or it has
+   *  no usable model at all (`available` is false then). */
+  needs?: "model";
 };
 
 export type BackendDiscoveryOptions = {
@@ -52,6 +58,9 @@ export type BackendDiscoveryOptions = {
   ollamaApi?: "ollama" | "openai";
   lmstudioBaseUrl?: string;
   llamacppBaseUrl?: string;
+  /** The person's own model per local server, and the ones they pinned for Ollama. */
+  chosenModels?: { ollama?: string; lmstudio?: string };
+  preferredModels?: string[];
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 };
@@ -304,7 +313,7 @@ export async function discoverBackendAvailability(
 ): Promise<BackendReadiness[]> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 1500;
-  const ollamaBase = (options.ollamaBaseUrl ?? "http://127.0.0.1:11434").replace(/\/+$/, "");
+  const ollamaBase = ollamaAddress(options.ollamaBaseUrl);
   const lmstudioBase = options.lmstudioBaseUrl ?? "http://127.0.0.1:1234/v1";
   const llamacppBase = options.llamacppBaseUrl ?? "http://127.0.0.1:8080/v1";
   const json = { fetchImpl, timeoutMs };
@@ -325,21 +334,43 @@ export async function discoverBackendAvailability(
     ],
   ]);
   const live = new Map<string, boolean>();
-  await Promise.all(
-    [...checks].map(async ([backend, check]) => live.set(backend, await check)),
-  );
+  const models = new Map<string, LocalModelState>();
+  const chosen = options.chosenModels;
+  const [ollamaModels, lmstudioModels] = await Promise.all([
+    options.ollamaApi === "openai"
+      ? undefined
+      : checks.get("ollama")!.then((up) => up ? ollamaModelState({ address: ollamaBase, chosen: chosen?.ollama, preferred: options.preferredModels, timeoutMs, fetchImpl }) : undefined),
+    checks.get("lmstudio")!.then((up) => up ? lmstudioModelState({ address: lmstudioBase, chosen: chosen?.lmstudio, timeoutMs, fetchImpl }) : undefined),
+    ...[...checks].map(async ([backend, check]) => { live.set(backend, await check); }),
+  ]);
+  if (ollamaModels) models.set("ollama", ollamaModels);
+  if (lmstudioModels) models.set("lmstudio", lmstudioModels);
   return snapshot.map((entry) => {
     if (!live.has(entry.backend)) return entry;
-    const available = live.get(entry.backend) === true;
+    const running = live.get(entry.backend) === true;
+    const model = models.get(entry.backend)?.kind;
+    const needsModel = model !== undefined && model !== "ready" && model !== "unknown";
+    // With other models to choose from it is usable; with none it isn't.
+    const available = running && model !== "none" && model !== "no-tools";
     return {
       ...entry,
       available,
+      ...(needsModel ? { needs: "model" as const } : {}),
       // A reachable local service is usable even if its binary/app lives outside
       // our install probes. Preserve cli=false when stopped so the UI can still
       // distinguish "not installed" from "installed but not running".
-      ...(available ? { cli: true, auth: true, ready: true } : {}),
+      ...(running ? { cli: true, auth: true, ready: true } : {}),
     };
   });
+}
+
+/** False while the provider picked in the desktop app cannot be used yet, such as one
+ *  without its key. Panels replace an unusable provider with the only usable one as soon
+ *  as discovery is called complete, and a person's pick must not change by itself. */
+export function mayCallDiscoveryComplete(backends: BackendReadiness[], picked: string | undefined): boolean {
+  const entry = picked === undefined ? undefined : backends.find((b) => b.backend === picked);
+  if (entry?.needs === "model" && entry.available === false) return false;
+  return !entry || entry.ready || entry.available === true;
 }
 
 /** The panel's in-panel-OAuth status records — injectable for tests (so a test
@@ -591,6 +622,27 @@ export function backendReadiness(
   }
   return { backend: b, cli: false, auth: false, ready: false };
 }
+
+/** Every agent provider a panel tab can run on. */
+export const KNOWN_BACKENDS: ReadonlySet<string> = new Set([
+  "claude",
+  "codex",
+  "chatgpt",
+  "gemini",
+  "antigravity",
+  "pi",
+  "dsh",
+  "grok",
+  "qwen",
+  // Simple api-key providers (glm/kimi/moonshot) come from the registry.
+  ...OPENAI_KEY_PROVIDER_IDS,
+  "ollama",
+  "openrouter",
+  "lmstudio",
+  "llamacpp",
+  "custom",
+  "copilot", // EXPERIMENTAL: device-code sign-in, never a default or auto-pick
+]);
 
 /** Readiness for every known backend, plus a rolled-up any_ready. */
 export function allBackendReadiness(

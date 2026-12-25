@@ -150,6 +150,7 @@ import {
 } from "../services/ui-bridge.js";
 import { compareSemver } from "../services/self-update.js";
 import { describeInstallPanelAction } from "../services/panel-recovery.js";
+import { updateInManager } from "../services/panel-version-step.js";
 import {
   peekResolvedPanelBase,
   primePanelBase,
@@ -682,6 +683,15 @@ function ok(value: unknown): ToolResult {
       { type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) },
     ],
   };
+}
+
+/** A panel reply carrying a base64 picture, as an image the model can see. */
+function pictureResult(res: ToolResult): ToolResult {
+  if (res.isError) return res;
+  const reply = parseToolResultJson(res);
+  if (typeof reply?.image !== "string" || typeof reply.mimeType !== "string") return res;
+  const { image, mimeType, ...rest } = reply;
+  return { content: [{ type: "image", data: image as string, mimeType: mimeType as string }, ...ok(rest).content] };
 }
 
 /**
@@ -7247,7 +7257,7 @@ function formatShowMediaKindUnsupported(blocked: readonly UnsupportedShowMediaIt
   const items = blocked.map((b) => `  - ${b.filename} (${b.kind})`).join("\n");
   const update = describeInstallPanelAction(
     "update",
-    "update the ComfyUI-MCP panel via ComfyUI Manager",
+    updateInManager(needed),
   );
   const floor = needed ? ` to ≥${needed}` : " to a build that can paint it";
   const detected = version ? ` This tab announced panel ${version}.` : "";
@@ -7260,7 +7270,7 @@ function formatShowMediaKindUnsupported(blocked: readonly UnsupportedShowMediaIt
     `This panel cannot paint ${kindList}.${detected} ${why} ` +
     `Sending ${blocked.length === 1 ? "it" : "them"} would show a broken-image card and report success.\n` +
     `Items not sent:\n${items}\n` +
-    `${update}${floor}, then HARD-REFRESH the browser tab (Ctrl+Shift+R, or Cmd+Shift+R on macOS); ` +
+    `It needs an update${floor}: ${update}, restart ComfyUI, then HARD-REFRESH the browser tab (Ctrl+Shift+R, or Cmd+Shift+R on macOS); ` +
     `a restart alone leaves the tab running cached old JS.`
   );
 }
@@ -7293,7 +7303,7 @@ function frontendOnlyUnavailableNote(classType: string, ctx: PanelToolCtx): stri
       ` This tab announced panel ${advertised}, which is below this orchestrator's ` +
       `floor of ${required} — ${describeInstallPanelAction(
         "update",
-        "update the panel pack on the ComfyUI host",
+        updateInManager(required),
       )}, restart ComfyUI, then HARD-REFRESH the browser tab (Ctrl+Shift+R, or ` +
       `Cmd+Shift+R on macOS); a restart alone leaves the tab running cached old JS.`;
   }
@@ -7329,7 +7339,7 @@ function withFrontendOnlyPanelSkewNote(
   if (compareSemver(advertised, required) >= 0) return res;
   const update = describeInstallPanelAction(
     "update",
-    "update the panel pack on the ComfyUI host",
+    updateInManager(required),
   );
   return appendToolResultText(
     res,
@@ -9597,7 +9607,7 @@ function promotedPanelBuildRefusal(
   const advertised = tabAdvertisedPanelVersion(ctx);
   const update = describeInstallPanelAction(
     "update",
-    "update the ComfyUI-MCP panel via ComfyUI Manager",
+    updateInManager(floor),
   );
   // Never interpolate the caller's raw node_id: it is untrusted argument shape.
   // A container id that will not canonicalize is dropped from the sentence
@@ -9612,7 +9622,7 @@ function promotedPanelBuildRefusal(
       `bundle running, so none of them can clear it.` +
       (advertised ? ` This tab announced panel ${advertised}.` : "") +
       ` A promoted-container write needs ${floor ? `panel ≥${floor}` : "a newer panel build"}. ` +
-      `${update}, then HARD-REFRESH the browser tab (Ctrl+Shift+R, or Cmd+Shift+R on ` +
+      `${update}, restart ComfyUI, then HARD-REFRESH the browser tab (Ctrl+Shift+R, or Cmd+Shift+R on ` +
       `macOS); a restart alone leaves the tab running cached old JS.\n` +
       `Until then the value is still reachable by hand: ` +
       `panel_enter_subgraph(${enterArg}), then panel_set_widget on the ` +
@@ -25042,7 +25052,7 @@ export function buildPanelToolDefs(): PanelToolDef[] {
     ),
     def(
       "panel_configure_app_mode",
-      "Configure ComfyUI App Mode (the frontend's linear app view) for the OPEN workflow: which node widgets are the app's inputs, which nodes are its outputs, and whether it opens as an app or a graph by default. Writes extra.linearData / extra.linearMode on the live graph, MERGING into the existing workflow metadata — the workflow identity stamp and any other extra keys are preserved, never replaced. inputs and outputs each REPLACE the whole list (pass the full selection, not a delta — an empty array clears that list); omit a field to leave it unchanged. Every node id and widget name is validated against the open graph before anything is written, and unknown ones are refused by name, listing the widgets the node actually has. One Ctrl+Z step, and the App builder view updates without a reload. Requires a panel new enough to implement the command — an older panel answers that it does not implement it (update via ComfyUI Manager → update comfyui-mcp panel).",
+      "Configure ComfyUI App Mode (the frontend's linear app view) for the OPEN workflow: which node widgets are the app's inputs, which nodes are its outputs, and whether it opens as an app or a graph by default. Writes extra.linearData / extra.linearMode on the live graph, MERGING into the existing workflow metadata — the workflow identity stamp and any other extra keys are preserved, never replaced. inputs and outputs each REPLACE the whole list (pass the full selection, not a delta — an empty array clears that list); omit a field to leave it unchanged. Every node id and widget name is validated against the open graph before anything is written, and unknown ones are refused by name, listing the widgets the node actually has. One Ctrl+Z step, and the App builder view updates without a reload. Requires a panel new enough to implement the command — an older panel answers that it does not implement it, and how to update it.",
       {
         inputs: z
           .array(
@@ -27078,6 +27088,40 @@ export function buildPanelToolDefs(): PanelToolDef[] {
           .describe("The result id to open in the lightbox (from panel_civitai_results)."),
       },
       async (args: A, ctx) => ctx.call({ cmd: "civitai_open_lightbox", id: args.id }, 10000),
+    ),
+    def(
+      "panel_calliope",
+      // One line on purpose: every chat carries this, and most never use Calliope. The
+      // guide comes from Calliope itself, with the first reply after it opens.
+      "Open or work in CALLIOPE, a story-to-video studio beside the chat. 'open' first: its reply says how to work in it. Then 'tools' (names; by group or names for details), 'call' one, 'look' at what a job made, 'state', 'close'.",
+      {
+        action: z.enum(["open", "state", "tools", "call", "look", "close"]),
+        path: z.string().optional().describe("open: a page in Calliope"),
+        group: z.string().optional().describe("tools"),
+        names: z.array(z.string()).optional().describe("tools"),
+        tool: z.string().optional().describe("call"),
+        args: z.record(z.string(), z.unknown()).optional().describe("call"),
+        project_id: z.number().int().optional().describe("call: default is the open one"),
+        session_id: z.number().int().optional().describe("call: default is the open one"),
+        job_id: z.number().int().optional().describe("look"),
+      },
+      async (args: A, ctx) => {
+        try {
+          if (args.action === "call" && !args.tool) return fail("action 'call' needs a tool name; list them with action 'tools'.");
+          if (args.action === "look" && args.job_id == null) return fail("action 'look' needs a job_id; get one from list_jobs.");
+          const cmd = { cmd: "calliope", ...args };
+          const redirect = desktopCanvasRedirect(ctx, "panel_calliope");
+          if (redirect?.error) return fail(redirect.error);
+          if (redirect?.tabId) {
+            return pictureResult(
+              await dispatchToTab(ctx, redirect.tabId, cmd, 30000, () => reResolveDesktopTab(ctx, "panel_calliope")),
+            );
+          }
+          return pictureResult(await ctx.call(cmd, 30000));
+        } catch (err) {
+          return fail(err);
+        }
+      },
     ),
     def(
       "panel_training_open",

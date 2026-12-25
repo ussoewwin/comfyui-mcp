@@ -15,7 +15,7 @@
 // or `{ rid, ok: false, error }`. Frames WITHOUT a rid are panel-initiated
 // events (`hello`, `user_message`) and flow to `onPanelMessage`.
 
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { resolveLocale, trFor, type Locale } from "../i18n/index.js";
 import { logger } from "../utils/logger.js";
@@ -28,13 +28,14 @@ import {
   inheritWorkflowListReadiness,
   readWorkflowListReadiness,
 } from "./panel-workflow-readiness.js";
+import { chooseVersionStep, newestPanel, updateInManager } from "./panel-version-step.js";
 import { midCommandDisconnectMessage } from "./mid-command-remedy.js";
 import {
   describePanelUpdateRecovery,
   type PanelBundleSkew,
 } from "./panel-recovery.js";
 import { primePanelBase, verifiedPanelDiskVersion } from "./panel-workspace.js";
-import { compareSemver, detectInstallMode } from "./self-update.js";
+import { compareSemver, detectInstallMode, isNewer } from "./self-update.js";
 import { SHARED_SESSION_SCOPE, isScopeAddress } from "./session-scope.js";
 import type { ScopeRepinOutcome, ScopeRepinRequest } from "../orchestrator/turn-origins.js";
 import {
@@ -73,6 +74,69 @@ export interface BridgeSocket {
   terminate(): void;
   ping(): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
+}
+
+/** The credential a pod is given; see {@link UiBridge.useTicket}. */
+export interface BridgeTicket {
+  value: string;
+  /** Does this hello field prove the browser holds the pairing key? */
+  proves: (proof: unknown) => boolean;
+  /** A hello arrived without a valid proof. `reload` asks that page to reload. */
+  onWaiting?: (page: WaitingPage) => void;
+}
+
+export interface WaitingPage {
+  tabId: string;
+  panelVersion?: string;
+  /** This panel knows how to send a proof, so a missing one means it isn't paired. */
+  canProve: boolean;
+  /** Still connected and still waiting. */
+  here: () => boolean;
+  /** The ComfyUI the page came from, as the handshake showed it. */
+  origin?: string;
+  /** Tells an old panel that something is here, so it waits without warning the user. */
+  hold: () => void;
+  /** Asks the page to reload. False when it stayed: gone already, or unsaved work. */
+  reload: () => Promise<boolean>;
+  /** The panel's language, when it named one we have. */
+  locale?: Locale;
+  /** Puts a line in the panel's chat. Strangers read it too, so give no reasons in it. */
+  say: (text: string) => boolean;
+}
+
+/** Strangers can reach the waiting room, so it is small, quick to empty and takes little. */
+const MAX_WAITING = 128;
+const HELLO_LIMIT_MS = 10_000;
+const WAITING_LIMIT_MS = 15 * 60_000;
+const MAX_WAITING_HELLOS = 20;
+const MAX_WAITING_FRAME = 1024 * 1024;
+const MAX_WAITING_TAB_ID = 256;
+const RELOAD_LIMIT_MS = 15_000;
+
+/** Caps the frames a socket may send; returns the undo. `ws` only takes a limit per
+ *  server, and paired panels on the same server send large pictures. */
+function capFrames(sock: BridgeSocket, bytes: number): () => void {
+  const receiver = (sock as { _receiver?: { _maxPayload?: number } })._receiver;
+  const before = receiver?._maxPayload;
+  if (!receiver || typeof before !== "number") return () => {};
+  receiver._maxPayload = bytes;
+  return () => { receiver._maxPayload = before; };
+}
+
+/** `ws` closes a socket after a malformed frame, but first emits "error", which with
+ *  no listener would end the whole process. */
+function dropOnBadFrame(sock: BridgeSocket): void {
+  sock.on("error", (err: unknown) => {
+    logger.debug(`[ui-bridge] dropped a connection: ${err instanceof Error ? err.message : String(err)}`);
+  });
+}
+
+function requestToken(req: { url?: string } | undefined): string {
+  try {
+    return new URL(req?.url ?? "/", "http://127.0.0.1").searchParams.get("token") ?? "";
+  } catch {
+    return "";
+  }
 }
 
 export interface PanelEvent {
@@ -1132,9 +1196,9 @@ function buildPanelTooOldError(
   // nothing actionable is lost by declining to guess the cause.
   const provenOld =
     !!min && !!reading.version && SEMVER_RE.test(min.trim()) && compareSemver(reading.version, min) < 0;
-  const remedy = min
-    ? `update the ComfyUI-MCP panel to ≥${min} (ComfyUI Manager → update comfyui-mcp panel), then reconnect.`
-    : `update the ComfyUI-MCP panel to the latest release (ComfyUI Manager → update comfyui-mcp panel), then reconnect.`;
+  const remedy =
+    `${min ? `it needs panel ≥${min}. To update, ` : ""}` +
+    `${updateInManager(min && isNewer(min, newestPanel()) ? min : undefined)}. Then restart ComfyUI and reload the page.`;
   const e = new Error(
     provenOld
       ? `This ComfyUI-MCP panel is too old for "${cmd}"${detected} — ${remedy}`
@@ -3144,6 +3208,121 @@ export class UiBridge {
     return a.length === b.length && timingSafeEqual(a, b);
   }
 
+  private ticket: BridgeTicket | null = null;
+  private waitingRoom = new Set<{ sock: BridgeSocket; spoke: boolean }>();
+
+  /**
+   * Accept connections that carry a ticket: the credential a pod is given and serves
+   * to anyone who can reach it. A ticket alone opens nothing. Its connection waits,
+   * unregistered and unable to send a command, until its hello carries a valid proof.
+   */
+  useTicket(ticket: BridgeTicket): void {
+    this.ticket = ticket;
+  }
+
+  private ticketOk(provided: string): boolean {
+    if (!this.ticket) return false;
+    const a = Buffer.from(provided);
+    const b = Buffer.from(this.ticket.value);
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  /** Hand over a connection, by way of the waiting room when it came with a ticket. */
+  private admit(sock: BridgeSocket, needsProof: boolean, local: boolean, serverOrigin?: string): void {
+    const ticket = this.ticket;
+    if (!needsProof) return this.handleConnection(sock, local, serverOrigin);
+    if (!ticket || this.stopAdmission?.stopping) {
+      sock.close();
+      return;
+    }
+    // Full: the oldest that has spoken without a proof goes first. A paired browser is
+    // silent until its first frame, which proves it, so silent ones go last.
+    if (this.waitingRoom.size >= MAX_WAITING) {
+      const all = [...this.waitingRoom];
+      const out = all.find((w) => w.spoke) ?? all[0];
+      out?.sock.terminate();
+      if (out) this.waitingRoom.delete(out);
+    }
+    const place = { sock, spoke: false };
+    this.waitingRoom.add(place);
+    this.sockets.add(sock);
+    const uncap = capFrames(sock, MAX_WAITING_FRAME);
+    let hellos = 0;
+    let waiting = true;
+    let onGone: (() => void) | null = null;
+    let expiry = setTimeout(() => sock.terminate(), HELLO_LIMIT_MS);
+    expiry.unref?.();
+    const leave = (): void => {
+      waiting = false;
+      this.waitingRoom.delete(place);
+      clearTimeout(expiry);
+    };
+    const send = (frame: object): boolean => {
+      if (!waiting || sock.readyState !== 1) return false;
+      sock.send(JSON.stringify(frame));
+      return true;
+    };
+    sock.on("close", () => {
+      leave();
+      this.sockets.delete(sock);
+      onGone?.();
+    });
+    sock.on("message", (buf: unknown) => {
+      if (!waiting) return;
+      let hello: Record<string, unknown>;
+      try {
+        hello = JSON.parse(String(buf)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (hello?.type !== "hello") return;
+      if (ticket.proves(hello.bridge_proof)) {
+        leave();
+        uncap();
+        this.handleConnection(sock, local, serverOrigin);
+        (sock as unknown as { emit(event: string, data: unknown): boolean }).emit("message", buf);
+        return;
+      }
+      let tabId = typeof hello.tab_id === "string" ? hello.tab_id : "";
+      // Old panels put the workflow's path in it, which can be long. Only its identity matters here.
+      if (tabId.length > MAX_WAITING_TAB_ID) tabId = createHash("sha256").update(tabId).digest("hex");
+      const version = typeof hello.panel_version === "string" ? hello.panel_version : undefined;
+      const turn = ++hellos;
+      if (turn > MAX_WAITING_HELLOS || (version?.length ?? 0) > 64) {
+        sock.terminate();
+        return;
+      }
+      if (!place.spoke) {
+        place.spoke = true;
+        clearTimeout(expiry);
+        expiry = setTimeout(() => sock.terminate(), WAITING_LIMIT_MS);
+        expiry.unref?.();
+      }
+      ticket.onWaiting?.({
+        tabId,
+        panelVersion: version,
+        // One page per connection: its newest hello.
+        here: () => waiting && sock.readyState === 1 && turn === hellos,
+        canProve: hello.bridge_proof_v === 1,
+        origin: serverOrigin,
+        locale: typeof hello.locale === "string" ? (resolveLocale(hello.locale) ?? undefined) : undefined,
+        say: (text) => send({ type: "say", text }),
+        hold: () => void send({ type: "ack", kind: "degraded" }),
+        // A page that reloads drops its socket; one with unsaved work keeps it.
+        reload: () =>
+          new Promise<boolean>((resolve) => {
+            if (!send({ rid: randomUUID(), cmd: "soft_reload", scope: "frontend" })) return resolve(false);
+            const timer = setTimeout(() => resolve(false), RELOAD_LIMIT_MS);
+            timer.unref?.();
+            onGone = () => {
+              clearTimeout(timer);
+              resolve(true);
+            };
+          }),
+      });
+    });
+  }
+
   start(): void {
     this.portInUse = false;
     this.readyPromise = new Promise<boolean>((resolve) => {
@@ -3227,7 +3406,7 @@ export class UiBridge {
             } catch {
               provided = "";
             }
-            if (this.tokenOk(provided)) return cb(true);
+            if (this.tokenOk(provided) || this.ticketOk(provided)) return cb(true);
             logger.warn("[ui-bridge] rejected a bridge connection with a missing/invalid token");
             cb(false, 401, "Unauthorized");
           }
@@ -3322,13 +3501,19 @@ export class UiBridge {
       // relay-client.ts / the relay README for why that's believed low-risk).
       this.missedPongs.set(sock, 0);
       sock.on("pong", () => this.missedPongs.set(sock, 0));
+      dropOnBadFrame(sock);
       // SERVER-OBSERVED handshake Origin, kept as syntactically validated metadata.
       // On this tokenless local listener a non-browser client can forge the header,
       // so it is never an authorization signal for outbound MCP requests.
       const handshakeOrigin = normalizeHandshakeOrigin(req?.headers?.origin);
       // Trusted-local ONLY when the primary listener is a token-less loopback bind
       // (no LAN bind, no tunnel/secure token in front) — see handleConnection's doc.
-      this.handleConnection(sock, !this.token && isLoopbackBindHost(this.host), handshakeOrigin);
+      this.admit(
+        sock,
+        !!this.token && !this.tokenOk(requestToken(req)),
+        !this.token && isLoopbackBindHost(this.host),
+        handshakeOrigin,
+      );
     });
   }
 
@@ -3345,7 +3530,7 @@ export class UiBridge {
    *   it leaves the connection unable to ever adopt a workflow fence.
    */
   attachRelayConnection(sock: BridgeSocket, serverOrigin?: string): void {
-    this.handleConnection(sock, false, serverOrigin);
+    this.admit(sock, true, false, serverOrigin);
   }
 
   /**
@@ -3357,9 +3542,14 @@ export class UiBridge {
    * Resolves once bound; rejects if the port can't be bound. Idempotent-ish: the
    * caller is responsible for not re-binding the same port.
    */
-  addListener(host: string, port: number, token: string): Promise<void> {
+  addListener(host: string, port: number, token: string, acceptTicket = false): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       let settled = false;
+      const listenerTokenOk = (provided: string): boolean => {
+        const a = Buffer.from(provided);
+        const b = Buffer.from(token);
+        return a.length === b.length && timingSafeEqual(a, b);
+      };
       const wss = new WebSocketServer({
         port,
         host,
@@ -3372,9 +3562,7 @@ export class UiBridge {
           } catch {
             provided = "";
           }
-          const a = Buffer.from(provided);
-          const b = Buffer.from(token);
-          if (a.length === b.length && timingSafeEqual(a, b)) return cb(true);
+          if (listenerTokenOk(provided) || (acceptTicket && this.ticketOk(provided))) return cb(true);
           logger.warn("[ui-bridge] pairing listener rejected a connection with a missing/invalid token");
           cb(false, 401, "Unauthorized");
         },
@@ -3382,6 +3570,7 @@ export class UiBridge {
       wss.on("connection", (sock, req) => {
         this.missedPongs.set(sock, 0);
         sock.on("pong", () => this.missedPongs.set(sock, 0));
+        dropOnBadFrame(sock);
         // #2757/#2752 — READ THE HANDSHAKE `Origin`, exactly as the primary
         // listener does. This callback used to take `(sock)` alone and throw the
         // upgrade request away, so every connection arriving here had
@@ -3401,7 +3590,12 @@ export class UiBridge {
         // `local` stays false. This listener is token-gated and reachable off the
         // machine; the origin is identity/diagnostic metadata, never a
         // trusted-local or authorization signal (see handleConnection's doc).
-        this.handleConnection(sock, false, normalizeHandshakeOrigin(req?.headers?.origin));
+        this.admit(
+          sock,
+          !listenerTokenOk(requestToken(req)),
+          false,
+          normalizeHandshakeOrigin(req?.headers?.origin),
+        );
       });
       wss.on("listening", () => {
         settled = true;
@@ -6299,7 +6493,7 @@ export class UiBridge {
    *  described away — hence "no ComfyUI canvas tab", never "nothing at all".
    *
    *  That observation is a BUCKET holding at least five situations (no ComfyUI
-   *  running, ComfyUI running without the pack loaded, the Agent tab open but never
+   *  running, ComfyUI running without the pack loaded, the panel's tab open but never
    *  Connected — the panel attaches only on Connect, so this is the ordinary state
    *  of a freshly opened tab — a panel that connected to some OTHER bridge address,
    *  and a panel that reached THIS bridge whose handshake never completed). That
@@ -6338,7 +6532,7 @@ export class UiBridge {
   noPanelGuidance(): string {
     return this.hasEverConnected()
       ? "the ComfyUI panel tab is not connected — this is almost always because ComfyUI was just restarted or the browser tab reloaded, which drops the Agent panel's socket. Ask the user to refresh (reload) the ComfyUI browser tab to reconnect the Agent panel, then retry. (The comfyui-mcp-panel pack IS installed — a tab connected earlier this session — so this is a reconnect, not an install problem.)"
-      : `no panel connected — no ComfyUI canvas tab has connected to this bridge (bound on ${this.host}:${this.port}) since it started. That is the whole of what is known here, and it does not distinguish which of the steps below is the missing one. Ask the user to check, in this order: (1) is ComfyUI open in a browser at all; (2) does its sidebar have an Agent tab — if not, that ComfyUI does not have the panel pack installed and loaded (ComfyUI-Manager lists it as comfyui-agent-panel; the install_comfyui(action:'panel') tool can do it too, but only when this session has that tool AND the ComfyUI is on this machine — it is local-only and refuses in remote/cloud mode, so a remote ComfyUI has to be installed on its own host); (3) if the Agent tab is there, has a provider been picked and Connect clicked? The panel attaches on Connect, never on load, so a freshly opened tab is expected to show nothing yet; (4) if it reports itself connected and this bridge still has no tab, that splits two ways this state cannot tell apart, because a tab only appears here once a socket completes a valid hello: EITHER the panel reached some other bridge, OR it reached this one and the handshake never completed (a rejected token, or a socket that opened and never helloed — both leave this count at zero). The orchestrator log separates them: a rejected or silent socket is logged here, and nothing arriving at all means it is dialling elsewhere. For the elsewhere case the panel dials whatever is in its Settings → Advanced → Bridge URL, so compare that against what this orchestrator reported when it started — a LAN bind prints a ready-to-paste Bridge URL carrying a reachable host and the required token, a loopback run prints its ws:// address, and a secure-tunnel run prints a ready-to-paste wss:// address, so a hand-set Bridge URL should match that value.`;
+      : `no panel connected — no ComfyUI canvas tab has connected to this bridge (bound on ${this.host}:${this.port}) since it started. That is the whole of what is known here, and it does not distinguish which of the steps below is the missing one. Ask the user to check, in this order: (1) is ComfyUI open in a browser at all; (2) does its sidebar have a tab named "ComfyUI-MCP" ("Agent" in panels up to 1.2.2) — if not, that ComfyUI does not have the panel pack installed and loaded (in ComfyUI-Manager, search for comfyui-agent-panel. ${chooseVersionStep()} and restart ComfyUI. The install_comfyui(action:'panel') tool can do it too, but only when this session has that tool AND the ComfyUI is on this machine — it is local-only and refuses in remote/cloud mode, so a remote ComfyUI has to be installed on its own host); (3) if that tab is there, has a provider been picked and Connect clicked? The panel attaches on Connect, never on load, so a freshly opened tab is expected to show nothing yet; (4) if it reports itself connected and this bridge still has no tab, that splits two ways this state cannot tell apart, because a tab only appears here once a socket completes a valid hello: EITHER the panel reached some other bridge, OR it reached this one and the handshake never completed (a rejected token, or a socket that opened and never helloed — both leave this count at zero). The orchestrator log separates them: a rejected or silent socket is logged here, and nothing arriving at all means it is dialling elsewhere. For the elsewhere case the panel dials whatever is in its Settings → Advanced → Bridge URL, so compare that against what this orchestrator reported when it started — a LAN bind prints a ready-to-paste Bridge URL carrying a reachable host and the required token, a loopback run prints its ws:// address, and a secure-tunnel run prints a ready-to-paste wss:// address, so a hand-set Bridge URL should match that value.`;
   }
 
   status(): string {

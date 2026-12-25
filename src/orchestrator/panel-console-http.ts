@@ -9,7 +9,7 @@
 import { createReadStream, existsSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
-import { allBackendReadiness } from "./backend-readiness.js";
+import { allBackendReadiness, KNOWN_BACKENDS } from "./backend-readiness.js";
 import { getLoraCatalog, loraPreviewsDir } from "../services/lora-catalog.js";
 import {
   setPanelSecret,
@@ -33,24 +33,8 @@ import {
   panelPromptsPath,
   setPromptOverride,
 } from "../services/prompt-overrides.js";
-import { OPENAI_KEY_PROVIDER_IDS } from "../services/openai-provider-registry.js";
 import { processLocale, resolveLocale, trFor, type Locale } from "../i18n/index.js";
 import { logger } from "../utils/logger.js";
-
-// The simple api-key providers (glm/kimi/moonshot) are spliced in from the
-// openai-provider-registry so a new one appears here by adding a registry entry.
-const KNOWN_BACKENDS: string[] = [
-  "claude",
-  "codex",
-  "chatgpt",
-  "gemini",
-  "antigravity",
-  "dsh",
-  "grok",
-  ...OPENAI_KEY_PROVIDER_IDS,
-  "ollama",
-  "copilot", // EXPERIMENTAL — see orchestrator/index.ts's copilotModel comment
-];
 
 export interface PanelConsoleHttpServer {
   readonly port: number;
@@ -225,6 +209,27 @@ function tokenOk(req: IncomingMessage, expected?: string): boolean {
     const h = (req.headers["authorization"] || "").replace(/^Bearer\s+/i, "");
     return q === expected || h === expected;
   } catch { return false; }
+}
+
+/** Was this asked for by a loopback name? A website can point its own domain at
+ *  127.0.0.1 (DNS rebinding) and read the answer, but its Host is still that domain. */
+function loopbackHostHeader(req: IncomingMessage): boolean {
+  try {
+    const { hostname } = new URL(`http://${req.headers.host ?? ""}`);
+    return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+/** The address without a login, query or fragment: any of them can hold a secret. */
+function addressOnly(url: string): string {
+  try {
+    const u = new URL(url);
+    return u.origin + u.pathname.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
 }
 
 function readJsonBody(req: IncomingMessage): Promise<any> {
@@ -790,7 +795,11 @@ export function startPanelConsoleHttpServer(opts: {
   host?: string;
   bridgePort: number;
   comfyuiUrl: string;
+  /** The ComfyUI in use now: a panel that connects can move the bridge to another. */
+  currentComfyuiUrl?: () => string;
   token?: string;
+  /** Which provider is in use, and how to pick another. */
+  agent?: { current(): string; choose(backend: string): number | null };
 }): Promise<PanelConsoleHttpServer> {
   const host = opts.host ?? "127.0.0.1";
 
@@ -1118,7 +1127,25 @@ export function startPanelConsoleHttpServer(opts: {
       sendJson(res, 405, { ok: false, error: "method not allowed" });
       return;
     }
+    if (path === "/api/agent") {
+      if (!tokenOk(req, opts.token)) { sendJson(res, 401, { ok: false, error: "unauthorized" }); return; }
+      if (!opts.agent) { sendJson(res, 404, { ok: false, error: "not available" }); return; }
+      if (req.method === "GET") { sendJson(res, 200, { ok: true, current: opts.agent.current() }); return; }
+      if (req.method === "POST") {
+        let body: any;
+        try { body = await readJsonBody(req); } catch { sendJson(res, 400, { ok: false, error: "bad json" }); return; }
+        const backend = String(body?.backend ?? "").toLowerCase();
+        const chosen_at = opts.agent.choose(backend);
+        if (chosen_at === null) { sendJson(res, 400, { ok: false, error: `unknown agent "${backend}"` }); return; }
+        sendJson(res, 200, { ok: true, chosen_at });
+        return;
+      }
+      sendJson(res, 405, { ok: false, error: "method not allowed" });
+      return;
+    }
     if (req.method === "GET" && path === "/api/status") {
+      // No token here: the desktop app also asks bridges it did not start.
+      if (!loopbackHostHeader(req)) { sendJson(res, 403, { ok: false, error: "forbidden" }); return; }
       const { backends, any_ready } = allBackendReadiness(KNOWN_BACKENDS);
       const bound = server.address();
       const boundPort =
@@ -1129,7 +1156,9 @@ export function startPanelConsoleHttpServer(opts: {
         console_url: liveUrl,
         bridge_port: opts.bridgePort,
         bridge_url: `ws://${host}:${opts.bridgePort}`,
-        comfyui_url: opts.comfyuiUrl,
+        // The page of the ComfyUI we started with may read this too (CORS above). It must
+        // not learn where the bridge went next: a pod's address can be all it takes to use it.
+        comfyui_url: addressOnly(origin ? opts.comfyuiUrl : (opts.currentComfyuiUrl?.() ?? opts.comfyuiUrl)),
         backends,
         any_ready,
       });

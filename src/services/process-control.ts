@@ -384,6 +384,8 @@ export interface RestartComfyUIOptions {
   additionalFlags?: readonly string[];
   /** Exact target identity the caller assessed and authorized for this restart. */
   targetFence?: ComfyUITargetFence;
+  /** Remote ComfyUI only: asked right before the reboot is sent; false sends nothing. */
+  stillWanted?: () => Promise<boolean>;
 }
 
 function currentTargetFence(): ComfyUITargetFence {
@@ -589,7 +591,7 @@ function findDesktopAppPidsWithStatus(): ProcessListProbe {
       try {
         const out = execSync(
           `tasklist /FI "IMAGENAME eq ${exe}" /FO CSV /NH`,
-          { encoding: "utf-8", timeout: 5000 },
+          { encoding: "utf-8", timeout: 5000, windowsHide: true },
         ).trim();
         for (const line of out.split("\n")) {
           // CSV format: "ComfyUI.exe","12345","Console","1","206,248 K"
@@ -638,6 +640,7 @@ function findPythonProcessPids(): ProcessListProbe {
         ? execSync(`tasklist /FI "IMAGENAME eq ${name}" /FO CSV /NH`, {
             encoding: "utf-8",
             timeout: 5000,
+            windowsHide: true,
           })
         : execSync(`pgrep -x "${name}"`, {
             encoding: "utf-8",
@@ -684,6 +687,7 @@ function killProcessTree(pid: number): void {
       execSync(`taskkill /PID ${pid} /T /F`, {
         encoding: "utf-8",
         timeout: 10000,
+        windowsHide: true,
       });
     } else {
       // Try SIGTERM first, then SIGKILL after a short wait
@@ -1304,7 +1308,7 @@ function findDesktopExeFromCommonPaths(): string | undefined {
     ];
     for (const p of candidates) {
       try {
-        const result = execSync(`if exist "${p}" echo found`, { encoding: "utf-8", timeout: 2000 });
+        const result = execSync(`if exist "${p}" echo found`, { encoding: "utf-8", timeout: 2000, windowsHide: true });
         if (result.includes("found")) return p;
       } catch {
         // Not found
@@ -5648,6 +5652,8 @@ function getRemoteRebootTiming(): RemoteRebootTiming {
  * way back.
  */
 async function restartViaManagerReboot(context: {
+  /** See RestartComfyUIOptions.stillWanted. */
+  stillWanted?: () => Promise<boolean>;
   /** Human label for logs and the success message ("remote" | "Desktop"). */
   label: string;
   /**
@@ -5717,6 +5723,7 @@ async function restartViaManagerReboot(context: {
 
 async function restartViaManagerRebootDispatch(
   context: {
+    stillWanted?: () => Promise<boolean>;
     label: string;
     prior?: { argv: string[]; generation: number };
     isDesktop?: boolean;
@@ -5797,6 +5804,16 @@ async function restartViaManagerRebootDispatch(
         "so the reboot was not sent — it would have gone to a different server " +
         "than the one this call read. Nothing was restarted. Re-run the restart " +
         "to act on the current target.",
+      listener_ownership: unclassifiedOwnership(),
+    };
+  }
+
+  if (context.stillWanted && !(await context.stillWanted())) {
+    return {
+      stopped: false,
+      started: false,
+      startup: "not-attempted",
+      message: "Something started on ComfyUI while this restart was preparing, so the reboot was not sent.",
       listener_ownership: unclassifiedOwnership(),
     };
   }
@@ -6375,7 +6392,7 @@ export async function restartComfyUI(
     }
     // Remote target: can't process-control it, but a Manager HTTP reboot brings
     // back a self-supervised ComfyUI (e.g. the tunnelled Desktop app).
-    return restartViaManagerReboot({ label: "remote" });
+    return restartViaManagerReboot({ label: "remote", stillWanted: options.stillWanted });
   }
   // panel#1262: an EXTERNALLY-MANAGED local instance (container, systemd unit,
   // launcher) offers nothing the kill+relaunch path can validate — its bare
