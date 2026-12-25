@@ -16,7 +16,7 @@ separate step: on this install the moss family runs through ComfyUI's
 `moss t2i` workflow template (`HSWQMossImagePromptEnhancer` also expands a
 short idea inside the graph, but when a compiled prompt is supplied it should
 be used as the prompt directly), driven with the comfyui tools
-(`enqueue_workflow` action `run_template`, `template` "moss t2i").
+(`enqueue_workflow` `action:"run_template"`, `template` "moss t2i").
 
 ## Choose the deliverable
 
