@@ -1061,28 +1061,26 @@ describe("#2407 WIRING: the guard actually runs on the paths that matter", () =>
     expect(pkg.scripts.test).toContain("scripts/run-checks.mjs");
   });
 
-  it("and npm test is what ci.yml and release.yml both run", () => {
-    // release.yml enforcing less than ci.yml is a documented past failure in this
-    // repo — three gates were CI-only and a tag could publish what a pull request
-    // would have blocked. Wiring into `npm test` is what keeps the two in step.
+  it("and npm test is what ci.yml runs", () => {
+    // Fork note: the tag-triggered release workflow (release.yml) and the MCP
+    // Registry publish workflow are removed in this fork, so ci.yml is the
+    // remaining path that runs the guard.
     expect(read(".github", "workflows", "ci.yml")).toMatch(/^\s*-\s*run:\s*npm test\s*$/m);
-    expect(read(".github", "workflows", "release.yml")).toMatch(/^\s*-\s*run:\s*npm test\s*$/m);
   });
 
-  it("and both check out at fetch-depth: 0, or the guard silently checks nothing", () => {
+  it("and ci.yml checks out at fetch-depth: 0, or the guard silently checks nothing", () => {
     // The guard cannot verify a truncated history and correctly declines to try.
     // That makes `fetch-depth: 0` load-bearing: drop it and every run becomes a
     // structural check that still exits 0 — a gate that passes because it looked
-    // at nothing. Both files already set it (for check:blog-stale); this pins it
+    // at nothing. ci.yml already sets it (for check:blog-stale); this pins it
     // as a dependency of THIS guard too, so removing it fails here rather than
     // quietly disarming the release gate.
-    // Anchored to a whole LINE, not a substring. Both files also EXPLAIN
+    // Anchored to a whole LINE, not a substring. ci.yml also EXPLAINS
     // fetch-depth: 0 in a comment, so the loose form of this assertion matched the
     // prose and survived setting the real key to 1 — a wiring test that passes on
     // a comment is worth less than no test, because it reads as coverage.
     const settingLine = /^\s*fetch-depth:\s*0\s*$/m;
     expect(read(".github", "workflows", "ci.yml")).toMatch(settingLine);
-    expect(read(".github", "workflows", "release.yml")).toMatch(settingLine);
   });
 
   it("and the guard shares ONE release-commit predicate with the generator", () => {

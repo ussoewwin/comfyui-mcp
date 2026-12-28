@@ -13,7 +13,6 @@
 // never requested until the registry has been seen to hold the file. A test
 // that only checked "eventually reports live" would pass with the bug back in.
 
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { listingUrl, probeUrl, waitForNpmRelease } from "../../scripts/lib/npm-live.mjs";
@@ -136,24 +135,5 @@ describe("waiting for npm to serve a release", () => {
     };
     const result = await run(r, { fetchImpl: flaky });
     expect(result.live).toBe(true);
-  });
-});
-
-describe("the release workflow waits for npm", () => {
-  const workflow = readFileSync(new URL("../../.github/workflows/release.yml", import.meta.url), "utf8");
-  const at = (needle: string) => workflow.indexOf(needle);
-
-  it("runs the wait as its last step, on the dist-tag it published to", () => {
-    const wait = at('run: node scripts/wait-npm-live.mjs --tag "${{ steps.disttag.outputs.value }}"');
-    expect(wait).toBeGreaterThan(-1);
-    expect(wait).toBeGreaterThan(at("- name: Publish to npm"));
-    // After the GitHub Release, so a slow registry never holds that back.
-    expect(wait).toBeGreaterThan(at("- name: Create GitHub Release"));
-    expect(workflow.slice(wait)).not.toContain("- name:");
-  });
-
-  it("requests no package file anywhere else", () => {
-    // The only code allowed to build that URL is the script that orders it safely.
-    expect(workflow).not.toMatch(/\.tgz|npm pack comfyui-mcp@|npm view/);
   });
 });
