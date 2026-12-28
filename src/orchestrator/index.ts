@@ -117,6 +117,7 @@ import { listSessions, loadTranscript } from "./history.js";
 import { getQueueVerified, uploadImageHttp, resetClient } from "../comfyui/client.js";
 import { calliopeStatus, openCalliope } from "../services/calliope.js";
 import { answerCivitaiFileFrame, civitaiFileAck } from "../services/civitai-version-file.js";
+import { handleRecoverSaveFrame, type RecoverSaveFrame } from "../services/workflow-recover-save.js";
 import { CivitaiReturnListener } from "../services/civitai-return.js";
 import {
   setConnectedPanelFallbackOrigins,
@@ -4446,7 +4447,7 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     }
   }
 
-  // The SDK's slash commands (built-ins like /compact, plus any loaded skills) —
+  // The SDK's slash commands (built-ins like /compact) —
   // probed once and surfaced in the panel composer's completion menu.
   let commandsPromise: Promise<SlashCommand[]> | null = null;
   function ensureCommands(): Promise<SlashCommand[]> {
@@ -4458,8 +4459,8 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
     }
     return commandsPromise;
   }
-  // The SDK reports EVERY command the user's Claude install exposes — including
-  // all their unrelated skills/plugins (Cloudflare, codex:*, etc.). Surface only
+  // The SDK can report more commands than belong in a panel (its bundled skills
+  // and, before settingSources was switched off, the user's own). Surface only
   // the built-ins that make sense inside the ComfyUI panel chat.
   const PANEL_SLASH_ALLOWLIST = new Set(["compact", "context", "usage", "loop", "goal", "clear"]);
   function pushCommands(tabId: string): void {
@@ -6762,6 +6763,14 @@ export async function runPanelOrchestrator(options: { controlStdio?: boolean } =
           `[panel-orchestrator] civitai_file → ${reply.ok ? `ok (${reply.bytes}B)` : `refused (${reply.code})`} (tab ${tabId.slice(0, 8)})`,
         );
       });
+      return;
+    }
+
+    // The tab's own save got no answer from ComfyUI. Save the same graph from here,
+    // through ComfyUI's own save route.
+    if (event.type === "workflow_recover_save" && event.tab_id) {
+      const tabId = event.tab_id;
+      void trackWork(() => handleRecoverSaveFrame(bridge, tabId, event as RecoverSaveFrame));
       return;
     }
 
