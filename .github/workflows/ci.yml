@@ -15,7 +15,11 @@ jobs:
       # Let every OS finish and report — a red leg still fails the PR.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Fork note: the macOS leg is removed in this fork. Every fork run left it
+        # unattended - "The job was not acquired by Runner of type hosted even after
+        # multiple attempts" (macOS arm64 capacity constraints) - and it was
+        # cancelled after 15 minutes, keeping CI red on every push.
+        os: [ubuntu-latest, windows-latest]
         include:
           # windows-latest is now Windows Server 2025 + Visual Studio 2026 (18.x). Node 22's
           # bundled npm 10.9.x ships node-gyp 11.5, which only recognises VS 2017–2022, and
