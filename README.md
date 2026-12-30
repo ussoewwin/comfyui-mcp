@@ -27,7 +27,7 @@ An independent, open source project. Not made by Comfy Org.
 [![ComfyUI-MCP MCP server](https://glama.ai/mcp/servers/artokun/comfyui-mcp/badges/card.svg)](https://glama.ai/mcp/servers/artokun/comfyui-mcp)
 [![ComfyUI-MCP MCP server](https://glama.ai/mcp/servers/artokun/comfyui-mcp/badges/score.svg)](https://glama.ai/mcp/servers/artokun/comfyui-mcp)
 
-[![Deploy on RunPod](https://img.shields.io/badge/Deploy_on-RunPod-673AB7?style=for-the-badge)](https://console.runpod.io/deploy?template=bnqtkvcer3&ref=dkx71w9b) [![Join the Discord](https://img.shields.io/badge/Discord-Join_%26_get_help-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/cW9arBhzCu) &nbsp;**One-click GPU pod.** A ready-to-run ComfyUI with this project + [Agent Panel](https://github.com/artokun/comfyui-mcp-panel) + ComfyUI-Manager v2 preinstalled, on your own GPU. No setup.
+[![Deploy on RunPod](https://img.shields.io/badge/Deploy_on-RunPod-673AB7?style=for-the-badge)](https://console.runpod.io/deploy?template=bnqtkvcer3&ref=dkx71w9b) [![Join the Discord](https://img.shields.io/badge/Discord-Join_%26_get_help-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/cW9arBhzCu) &nbsp;**One-click GPU pod.** A ready-to-run ComfyUI with this project + [Agent Panel](https://github.com/artokun/comfyui-mcp-panel) + ComfyUI-Manager v2 preinstalled, on your own GPU. Supply your own models.
 
 Works on macOS, Linux, and Windows. Auto-detects your ComfyUI installation and port.
 
@@ -669,9 +669,46 @@ npx -y comfyui-mcp@latest --comfyui-url http://localhost:8188 --force-remote
 | `COMFYUI_MCP_BRIDGE_ALLOWED_ORIGINS` | | Comma-separated trusted panel origins for a local bridge, e.g. `http://192.168.1.50:8188`. Use exact HTTP(S) origins, without paths or wildcards. The browser can also connect from loopback or the startup `COMFYUI_URL` origin. Restart the bridge after changes. |
 | `LOG_LEVEL` | `info` | Logging verbosity: `debug`, `info`, `warn`, `error` |
 
+### Model sources and download restrictions
+
+ComfyUI-MCP is an independent client for a ComfyUI instance you select. Search
+returns upstream results. Choose a file with `download_model`, or request a
+pack with `apply_manifest` to fetch its dependencies. Hugging Face file pages
+(`/blob/`) work alongside direct URLs. The computer doing the download contacts
+the upstream service using the applicable credentials and access rules.
+Standalone pack scripts install dependencies and list any missing weights for
+review. They leave model downloads to ComfyUI-MCP or the user.
+
+The [bundled list](scripts/model-download-policy.json) records reviewed source
+restrictions. To add restrictions without rebuilding, set
+`COMFYUI_MCP_MODEL_POLICY_FILE` to an absolute JSON file path in the MCP process
+and in the ComfyUI host environment for the panel. For example, to block one
+repository, a Civitai **version** and a particular file, use
+
+```json
+{
+  "version": 1,
+  "deny": ["hf:example/repository", "civitai:12345", "url:models.example/files/one.gguf"]
+}
+```
+
+Rules are case insensitive. A file rule matches the host and decoded path,
+ignoring credentials, query and fragment. Use the canonical Hugging Face host
+to cover its file pages and configured mirror. A missing or invalid configured
+file blocks new transfers until corrected. Restrictions also apply to resumed
+jobs and cache reuse. Existing installed files are left alone. For a remote
+ComfyUI-Manager install, MCP checks the URL before handoff. Manager controls
+subsequent requests on that machine.
+
+Report a source for review in [Issues](https://github.com/artokun/comfyui-mcp/issues)
+with the public model page, version and supporting evidence. Omit credentials,
+signed links and private files. Maintainers should record confirmed restrictions
+in both repositories and test the blocked source and an unrelated allowed source.
+An unlisted source has no implied approval or guarantee about generated media.
+
 ### Read-only Civitai downloads
 
-Local stdio users can sign in once to download login-required models with `download_model` and `action: "download_civitai"`. Anonymous downloads still work for public files. An explicit download `auth` or a configured `CIVITAI_API_TOKEN` keeps its existing priority. The panel browser has its own sign-in.
+Local stdio users can sign in once to download login-required models with `download_model` and `action: "download_civitai"`. Anonymous downloads still work for public files. An explicit download `auth` or a configured `CIVITAI_API_TOKEN` keeps its existing priority. The panel's CivitAI tab has [its own sign-in](#sign-in-of-the-panels-civitai-tab).
 
 1. In [Civitai Security & Apps](https://civitai.com/user/account), register a dedicated **public** OAuth application for this downloader. Allow only **ModelsRead** and the mandatory **UserRead**. Register `http://127.0.0.1:8188/civitai/download/callback`. The [loopback callback](https://github.com/civitai/civitai/blob/main/apps/auth/src/lib/server/oauth/redirect-uri.ts) uses that path on a temporary free port. No client secret is needed.
 2. Set the same local `COMFYUI_PATH`, `COMFYUI_PORT` and `COMFYUI_MCP_CIVITAI_CLIENT_ID` in your terminal and your MCP client's environment. Optionally set `COMFYUI_MCP_CIVITAI_PROFILE` in both. Restart the stdio client after changing its environment.
@@ -681,6 +718,12 @@ Local stdio users can sign in once to download login-required models with `downl
 Run `comfyui-mcp civitai status` to inspect expiry and renewal without refreshing. Run `comfyui-mcp civitai logout` with the same settings to clear local credentials and request revocation. Civitai can revoke other sessions for the same app. If offline, disconnect the app in Civitai settings as well.
 
 Credentials are scoped by client, local path, instance and profile under `~/.comfyui-mcp/civitai-downloader/`. Storage uses owner-only permissions on macOS and Linux, and Windows DPAPI on Windows. If a refresh response is lost, sign in again. The downloader retires each rotating token before use.
+
+### Sign-in of the panel's CivitAI tab
+
+The sign-in button in the panel's CivitAI tab is separate from the download sign-in above. The CivitAI tab's sign-in and private calls go through ComfyUI-MCP, on the computer that runs it. There is nothing to configure. Older panels keep this sign-in in ComfyUI instead.
+
+There is one such sign-in per user account on that computer. Every page of your ComfyUI shares it, whether you open it at `localhost`, at its network address, through a tunnel or on a pod, and so does another ComfyUI that you connect to the same ComfyUI-MCP. It is kept under `~/.comfyui-mcp/civitai-panel/` with the same protection as the download sign-in. It covers searches, collections, likes, generation data and workflow files in the tab. If CivitAI refuses a workflow file, the token from the **API Keys** card is tried next, and then a request without any sign-in, which is enough for a public file. Model downloads don't use this sign-in. Signing out in the CivitAI tab signs you out everywhere: it removes the sign-in from the computer and asks CivitAI to end it. If CivitAI can't be reached at that moment, also remove the app in your CivitAI account settings.
 
 ### Transports
 
@@ -733,7 +776,8 @@ for free with our fine-tuned models.** `ollama pull artokun/gemma4-comfyui-mcp:e
 server-verified trajectories over the full ComfyUI-MCP tool set, and is the
 panel's Ollama default. Stock `gemma4:*`/`qwen3:4b` are also validated end-to-end
 (`npm run test:local-llm`); gemma3 has no native tool calling and is
-unsupported. The full guide, covering hosted-model guidance (DeepSeek/MiMo/GLM class),
+unsupported. Ollama can run on another computer: choose **Add an Ollama server** in the
+panel's model picker and paste its address. The full guide, covering hosted-model guidance (DeepSeek/MiMo/GLM class),
 per-harness setup, and troubleshooting, is
 **[Local LLMs & other agents](https://comfyui-mcp.artokun.io/docs/local-llms)**.
 
