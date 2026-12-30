@@ -56,6 +56,39 @@ import { waitForPromptCompletion } from "../services/prompt-waiter.js";
  */
 const ENQUEUE_ACTIONS = ["enqueue", "rerun", "run_url", "template_schema", "run_template"] as const;
 
+const NO_OUTPUT_NODE_HINT =
+  "ComfyUI rejects any workflow with no output node (400 prompt_no_outputs), even for a model-loader connectivity test. Add and connect a terminal output node (output_node: true in /object_info, e.g. SaveImage or PreviewImage for images) that consumes what you want to test, or a minimal test chain ending in one. Nothing was enqueued, so no GPU work ran.";
+
+/**
+ * Refuse up-front only when object_info is already cached in this process AND
+ * proves that EVERY node in the graph has output_node:false. Dynamically read
+ * from client so partial test mocks without peekObjectInfoCache simply skip the
+ * pre-check and keep ComfyUI authoritative. Unknown class_types are never
+ * treated as non-output.
+ */
+async function localNoOutputReason(workflow: Record<string, unknown>): Promise<string | null> {
+  let info: Record<string, { output_node?: boolean } | undefined>;
+  try {
+    const clientMod = await import("../comfyui/client.js");
+    if (typeof clientMod.peekObjectInfoCache !== "function") return null;
+    const cached: unknown = clientMod.peekObjectInfoCache();
+    if (!cached || typeof cached !== "object") return null;
+    info = cached as Record<string, { output_node?: boolean } | undefined>;
+  } catch {
+    return null;
+  }
+  const nodes = Object.values(workflow);
+  if (nodes.length === 0) return null;
+  for (const node of nodes) {
+    const ct = (node as { class_type?: unknown } | null)?.class_type;
+    if (typeof ct !== "string" || !(ct in info)) return null;
+  }
+  const anyOutput = nodes.some(
+    (node) => info[String((node as { class_type: string }).class_type)]?.output_node === true,
+  );
+  return anyOutput ? null : NO_OUTPUT_NODE_HINT;
+}
+
 export function registerWorkflowExecuteTools(server: McpServer): void {
   server.tool(
     "enqueue_workflow",
@@ -126,14 +159,14 @@ export function registerWorkflowExecuteTools(server: McpServer): void {
         .boolean()
         .optional()
         .describe(
-          'action:"enqueue" and action:"run_template" — block until the job completes and return its outputs. Default false: return {prompt_id} immediately.',
+          'action:"enqueue" and action:"run_template" - block until the job completes and return its outputs. Default false: return {prompt_id} immediately. If the MCP client itself times out before this call returns, prompt_id can be lost in the abort; recover it with get_history (action:"active") instead of re-enqueueing.',
         ),
       timeout_s: z
         .number()
         .positive()
         .optional()
         .describe(
-          'action:"enqueue" and action:"run_template" — max seconds to wait when wait:true (default 300). On timeout the job keeps running; poll queue (action:"status").',
+          'action:"enqueue" and action:"run_template" - max seconds to wait when wait:true (default 300). On server-side timeout the job keeps running; poll queue (action:"status"). If your MCP client enforces its own ~45-60s request timeout, a larger timeout_s here never gets returned and prompt_id is dropped with the abort - prefer timeout_s <= 30 with polling, or recover the prompt_id via get_history (action:"active").',
         ),
     },
     async (args) => {
@@ -170,6 +203,10 @@ export function registerWorkflowExecuteTools(server: McpServer): void {
             // could exceed the node's declared max (issue #865). `args
             // .disable_random_seed` is deliberately NOT forwarded here — see its
             // description.
+            const noOutputReason = await localNoOutputReason(workflow);
+            if (noOutputReason) {
+              throw new ValidationError(noOutputReason);
+            }
             const result = await enqueueWorkflow(workflow, {
               disable_random_seed: true,
             });
@@ -299,6 +336,10 @@ export function registerWorkflowExecuteTools(server: McpServer): void {
           }
         }
       } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.includes("prompt_no_outputs") || /Prompt has no outputs/i.test(message)) {
+          return errorToToolResult(new ValidationError(`${message}\n\n${NO_OUTPUT_NODE_HINT}`));
+        }
         return errorToToolResult(err);
       }
     },

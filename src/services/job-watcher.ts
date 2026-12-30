@@ -111,6 +111,11 @@ export function pollIntervalMs(): number {
 
 const activeWatchers = new Map<string, WatcherState>();
 
+// Keep recently submitted prompt_ids after completion too, so callers whose
+// client-side wait timed out can still recover the prompt_id from this process.
+const recentWatched = new Map<string, { promptId: string; startTime: number }>();
+const MAX_RECENT_WATCHED = 50;
+
 // ── Private helpers ────────────────────────────────────────────────────
 
 function sleep(ms: number): Promise<void> {
@@ -457,6 +462,13 @@ export const JobWatcher = {
       workflow,
     };
     activeWatchers.set(promptId, state);
+    recentWatched.delete(promptId);
+    recentWatched.set(promptId, { promptId, startTime: state.startTime });
+    while (recentWatched.size > MAX_RECENT_WATCHED) {
+      const oldest = recentWatched.keys().next().value;
+      if (oldest === undefined) break;
+      recentWatched.delete(oldest);
+    }
 
     // ── WebSocket track (best-effort, local/remote only) ──
     // Comfy Cloud has no WebSocket; rely on the HTTP polling track instead.
@@ -578,6 +590,19 @@ export const JobWatcher = {
     return [...activeWatchers.keys()];
   },
 
+  /**
+   * Recent prompt_ids submitted through JobWatcher.watch (newest submission
+   * first, including ones that already completed).
+   */
+  listRecentWatched(): Array<{ promptId: string; startTime: number; active: boolean }> {
+    return [...recentWatched.values()]
+      .reverse()
+      .map((entry) => ({
+        promptId: entry.promptId,
+        startTime: entry.startTime,
+        active: activeWatchers.has(entry.promptId),
+      }));
+  },
   /**
    * Clean up old .reported completion files (called on startup).
    */

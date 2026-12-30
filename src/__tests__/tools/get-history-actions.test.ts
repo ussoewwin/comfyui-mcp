@@ -98,9 +98,9 @@ describe("get_history — schema shape", () => {
     );
   });
 
-  it("accepts exactly the four actions", () => {
+  it("accepts all declared actions", () => {
     const { schema } = capture();
-    for (const a of ["list", "diagnose", "stats", "suggest"]) {
+    for (const a of ["list", "diagnose", "stats", "suggest", "active"]) {
       expect(schema.action.safeParse(a).success, a).toBe(true);
     }
     expect(schema.action.safeParse("history").success).toBe(false);

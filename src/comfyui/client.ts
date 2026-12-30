@@ -1,5 +1,7 @@
 import { loginHint } from "../services/held-login.js";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { open } from "node:fs/promises";
+import { join } from "node:path";
 import { Client } from "@stable-canvas/comfyui-client";
 import { LoopbackWebSocket } from "../transport/loopback-websocket.js";
 import {
@@ -1479,13 +1481,49 @@ export interface GetLogsOptions {
   keyword?: string;
   /** Keep only the last N matching lines. */
   maxLines?: number;
+  /** Log source: "buffer" (/internal/logs, default) or "file" (local comfyui.log). */
+  source?: "buffer" | "file";
+  /** Include tqdm progress-bar redraw lines (excluded by default). */
+  includeProgress?: boolean;
 }
 
-export async function getLogs(opts?: GetLogsOptions): Promise<string[]> {
-  // Cloud mode has no /internal/logs equivalent; this always throws
-  // CLOUD_UNSUPPORTED, so there is nothing to select or scrub.
-  if (isCloudMode()) return cloudClient.getLogs();
+const MAX_LOG_FILE_READ_BYTES = 4 * 1024 * 1024;
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const TIMESTAMP_SPLIT_RE = /(?=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)? - )/g;
 
+function isProgressOnlyLine(line: string): boolean {
+  if (/\b(?:Traceback|Error|Exception)\b/i.test(line)) return false;
+  return /\d+%\|/.test(line) && /\|\s*\d+\/\d+\s*\[/.test(line);
+}
+
+/**
+ * Flatten ComfyUI's buffered log records into readable lines. LogInterceptor
+ * buffers raw stdout chunks, so tqdm redraws (CR, ANSI cursor moves) glue several
+ * timestamped records into one entry. Split them before keyword matching.
+ */
+function normalizeLogLines(rawLines: string[], includeProgress?: boolean): string[] {
+  const out: string[] = [];
+  for (const raw of rawLines) {
+    const cleanAnsi = raw.replace(ANSI_CSI_RE, "");
+    for (const chunk of cleanAnsi.split(/\r\n|\r|\n/)) {
+      for (const piece of chunk.split(TIMESTAMP_SPLIT_RE)) {
+        const text = piece.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "").trimEnd();
+        if (!text.trim()) continue;
+        if (includeProgress !== true && isProgressOnlyLine(text)) continue;
+        out.push(text);
+      }
+    }
+  }
+  return out;
+}
+
+interface LoadedLogSource {
+  lines: string[];
+  source: "buffer" | "file";
+  filePath?: string;
+}
+
+async function loadBufferLogSource(): Promise<LoadedLogSource> {
   // A managed/panel restart or Manager reboot leaves the cached client bound to
   // a socket that was torn down, so the first /internal/logs call after it
   // surfaces a bare "fetch failed" (issue #399) — regardless of any keyword the
@@ -1494,8 +1532,6 @@ export async function getLogs(opts?: GetLogsOptions): Promise<string[]> {
   // a fresh one before giving up, and surface the underlying error if it still
   // fails so callers see more than "fetch failed".
   let text: string;
-  // Capture the client this request runs on so the catch only resets THIS one
-  // (not a newer client a concurrent reset may have installed).
   const startClient = getClient();
   try {
     text = await startClient.fetchApi("/internal/logs").then((r) => r.text());
@@ -1507,11 +1543,6 @@ export async function getLogs(opts?: GetLogsOptions): Promise<string[]> {
     try {
       text = await getClient().fetchApi("/internal/logs").then((r) => r.text());
     } catch (err2) {
-      // A DIAGNOSED non-JSON answer is not a connection failure — the server (or
-      // whatever is in front of it) replied, and the diagnosis already names the
-      // endpoint, the status and what answered. Wrapping it in a ConnectionError
-      // titled "Failed to fetch" contradicted its own contents and sent readers
-      // to check whether ComfyUI was up when it demonstrably was (#828).
       if (isNonJsonResponseError(err2)) throw err2;
       if (isComfyTransportFailure(err) && isComfyTransportFailure(err2)) {
         const relayed = await panelReadFallback("logs", err2);
@@ -1532,17 +1563,73 @@ export async function getLogs(opts?: GetLogsOptions): Promise<string[]> {
     }
   }
 
-  // ComfyUI returns logs as a JSON-encoded string with \n separators,
-  // or as raw text depending on version. Handle both.
-  let lines: string[];
   try {
     const parsed = JSON.parse(text);
-    lines = (typeof parsed === "string" ? parsed : text).split("\n").filter(Boolean);
+    return {
+      lines: (typeof parsed === "string" ? parsed : text).split("\n").filter(Boolean),
+      source: "buffer",
+    };
   } catch {
-    // Not JSON — treat as raw text
-    lines = text.split("\n").filter(Boolean);
+    return { lines: text.split("\n").filter(Boolean), source: "buffer" };
   }
-  return selectAndScrubLogLines(lines, opts);
+}
+
+async function readTailOfFile(filePath: string): Promise<string> {
+  const fh = await open(filePath, "r");
+  try {
+    const st = await fh.stat();
+    const size = Math.min(st.size, MAX_LOG_FILE_READ_BYTES);
+    if (size <= 0) return "";
+    const buf = Buffer.alloc(size);
+    const { bytesRead } = await fh.read(buf, 0, size, st.size - size);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await fh.close();
+  }
+}
+
+async function loadFileLogSource(): Promise<LoadedLogSource> {
+  requireLocalComfyUI('get_system_stats (action:"logs", source:"file")');
+  const root = getComfyUIPath();
+  if (!root) {
+    throw new ComfyUIError(
+      'source:"file" requires a local ComfyUI root (COMFYUI_PATH) to locate comfyui.log.',
+      "NO_LOCAL_PATH",
+    );
+  }
+  const candidates = [join(root, "user", "comfyui.log"), join(root, "comfyui.log")];
+  for (const candidate of candidates) {
+    try {
+      const text = await readTailOfFile(candidate);
+      return { lines: text.split("\n"), source: "file", filePath: candidate };
+    } catch (err) {
+      const code = (err as { code?: string } | undefined)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw new ComfyUIError(
+          `Failed to read ComfyUI log file (${code ?? "error"}): ${err instanceof Error ? err.message : String(err)}`,
+          "LOG_FILE_READ_ERROR",
+        );
+      }
+    }
+  }
+  throw new ComfyUIError(
+    `No ComfyUI log file found. Checked: ${candidates.join("; ")}. ` +
+      'Pass source:"buffer" to read the in-memory log buffer, or check where this ComfyUI writes its log file.',
+    "LOG_FILE_NOT_FOUND",
+  );
+}
+
+async function loadLogSource(source: "buffer" | "file"): Promise<LoadedLogSource> {
+  return source === "file" ? loadFileLogSource() : loadBufferLogSource();
+}
+
+export async function getLogs(opts?: GetLogsOptions): Promise<string[]> {
+  // Cloud mode has no /internal/logs equivalent; this always throws
+  // CLOUD_UNSUPPORTED, so there is nothing to select or scrub.
+  if (isCloudMode()) return cloudClient.getLogs();
+
+  const loaded = await loadLogSource(opts?.source ?? "buffer");
+  return selectAndScrubLogLines(loaded.lines, opts);
 }
 
 /**
@@ -1561,7 +1648,7 @@ export async function getLogs(opts?: GetLogsOptions): Promise<string[]> {
  * every future call site has to remember.
  */
 function selectAndScrubLogLines(lines: string[], opts?: GetLogsOptions): string[] {
-  let selected = lines;
+  let selected = normalizeLogLines(lines, opts?.includeProgress);
   if (opts?.keyword) {
     const kw = opts.keyword.toLowerCase();
     selected = selected.filter((line) => line.toLowerCase().includes(kw));

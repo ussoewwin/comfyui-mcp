@@ -222,7 +222,7 @@ export function registerImageManagementTools(server: McpServer): void {
     "get_image",
     "Fetch, browse and inspect ComfyUI images and registered assets. Driven by the `action` parameter:\n" +
       '- action:"get" — Fetch a generated image from ComfyUI by FILENAME and return it as an inline image. Video/audio outputs (e.g. a VHS_VideoCombine .mp4) and allowlisted mesh/material attachments (.obj, .glb, .gltf, .fbx, .ply, .stl, .mtl) are saved to save_dir with their original extension instead of being rendered inline. Works with remote ComfyUI instances — does not require COMFYUI_PATH. Use get_history (action:"list") first to obtain the filename; if it returns `subfolder/filename`, pass that relative path as-is and get_image will split it automatically.\n' +
-      '- action:"view" — Inspect a registered image by asset_id or compare 1–32 images in one asset_ids batch. A batch returns previews in order, labels missing items, and shares a 8 MiB response budget. Send each batch in its own response. Combining separate calls can exceed client limits. Use action:"get" by filename to save the original, including audio or video.\n' +
+      '- action:"view" - Inspect a registered image by asset_id, preview 1–32 images in one asset_ids batch, OR pass `filename` (plus optional `subfolder`/`type`, exactly as in action:"get") to fetch and preview an output directly when you only have the filename from enqueue_workflow / get_history. A batch returns previews in order, labels missing items, and shares a 8 MiB response budget. Send each batch in its own response. Combining separate calls can exceed client limits.\n' +
       '- action:"list_outputs" — List recently generated image AND video files from ComfyUI\'s output/ directory, newest-first, with each file\'s kind (\'image\' | \'video\'), subfolder, size, and modification time. Covers stills (.png/.jpg/.jpeg/.bmp) and video/animation outputs (.mp4/.webm/.mov/.mkv/.m4v/.avi/.gif/.webp). LOCAL ComfyUI (COMFYUI_PATH set): a RECURSIVE filesystem scan of output/ (stills + video, including subfolders like video/ that VHS/SaveVideo write to) AND of temp/ for video files — VHS_VideoCombine with `save_output` unchecked writes the completed .mp4 (including the "-audio.mp4" a run completion names) there; those entries are tagged type:"temp" so action:"get" / upload_image (action:"stage") can fetch them. Reports size + modification time. Preview stills in temp/ (PreviewImage) are omitted. REMOTE ComfyUI: derives the list from /history over HTTP instead (size/modified are unavailable and omitted) and includes type:"temp" videos from history the same way. It does NOT return the media bytes themselves — fetch those with action:"get". USE THIS TO CONFIRM A VIDEO RENDER (e.g. VHS_VideoCombine / LTX / WAN output) when get_history (action:"list") shows the prompt done but lists no output: VHS-style video nodes write the file but often do NOT register in ComfyUI\'s /history, so the local filesystem scan is the reliable way to verify the .mp4 exists — then chain it with upload_image (action:"stage"). THAT GUARANTEE IS LOCAL-ONLY AND INVERTS ON A REMOTE TARGET: with no disk to scan, this falls back to /history, so a REMOTE listing can neither confirm nor deny a VHS video that never registered, and absence from it is NOT evidence the file is missing. Check a specific filename with action:"get" or upload_image (action:"stage") instead — both read /view. Every remote result says so in its own text. Read-only.\n' +
       '- action:"convert" — Re-encode a generated image to PNG, JPEG, or WebP and return it inline as an image content block. Source can be a registered asset_id or a path under the local ComfyUI output directory. Optionally writes the converted image back under the output directory and reports source/output size plus bytes saved.\n' +
       '- action:"analyze_color" — Measure the color of a rendered image (not by eye): returns black/white points, contrast (luma std), saturation, per-channel means + cast, and clipping — plus heuristic flags (washedOut, lowContrast, liftedBlacks, dimHighlights, lowSaturation, colorCast) and a one-line verdict. Source = asset_id, a ComfyUI output ref (filename/subfolder/type), or an image path. Pass reference_path to shot-match against a known-good frame (target−reference deltas). Set histogram:true to also get an overlaid R/G/B/luma histogram PNG. Use this to diagnose \'washed out\' objectively and decide a color fix; for a video, extract a frame to PNG first.\n' +
@@ -235,7 +235,7 @@ export function registerImageManagementTools(server: McpServer): void {
       action: z
         .enum(GET_IMAGE_ACTIONS)
         .describe(
-          'Which image/asset operation to perform. "get" requires `filename`; "view" needs exactly one of `asset_id` or `asset_ids`, "asset_metadata" requires `asset_id`; "convert" requires `format` plus exactly one of `asset_id`/`path`; action:"analyze_color" takes one source (`asset_id`, `filename`, or `path`); "list_outputs" and action:"list_assets" take no required parameters; "trash_outputs" needs `filenames` or a filter and moves nothing without `confirm: true`; "restore_outputs" requires `trash_ids`; "list_trash" takes only filters.',
+          'Which image/asset operation to perform. "get" requires `filename`; "view" needs exactly one of `asset_id`, `asset_ids` or `filename`, "asset_metadata" requires `asset_id`; "convert" requires `format` plus exactly one of `asset_id`/`path`; action:"analyze_color" takes one source (`asset_id`, `filename`, or `path`); "list_outputs" and action:"list_assets" take no required parameters; "trash_outputs" needs `filenames` or a filter and moves nothing without `confirm: true`; "restore_outputs" requires `trash_ids`; "list_trash" takes only filters.',
         ),
       filename: z
         .string()
@@ -255,7 +255,7 @@ export function registerImageManagementTools(server: McpServer): void {
         .max(MAX_VIEW_ASSETS)
         .optional()
         .describe(
-          'action:"view" — 1–32 registered image IDs in display order. Omit asset_id. Each gets an equal share of 8 MiB, including labels.',
+          'action:"view" - 1–32 registered image IDs in display order. Omit asset_id. Each gets an equal share of 8 MiB, including labels.',
         ),
       type: z
         .enum(["output", "input", "temp"])
@@ -422,210 +422,223 @@ export function registerImageManagementTools(server: McpServer): void {
           return value;
         };
 
-        switch (args.action) {
-          // ── GET (fetch by filename over /view, save to disk) ───────────────
-          case "get": {
-            const filename = requireField(
-              args.filename,
-              "get",
-              "filename",
-              'the output filename to fetch (from get_history or action:"list_outputs")',
-            );
-            const { base64, mimeType } = await getOutputImage(
-              filename,
-              args.type ?? "output",
-              args.subfolder ?? "",
-              // #1373 — the input dir legitimately holds workflow .json files.
-              // #2785 — still images use the 64 MB preview-source cap so
-              // max_preview_dimension can run instead of VIEW_TOO_LARGE at 32 MB.
-              { allowMedia: true, allowAttachment: true, allowJson: true, forInlinePreview: true },
-            );
+const runGetByFilename = async (forView: boolean) => {
+          const filename = requireField(
+      args.filename,
+      forView ? "view" : "get",
+      "filename",
+            'the output filename to fetch (from get_history or action:"list_outputs")',
+          );
+          const { base64, mimeType } = await getOutputImage(
+            filename,
+            args.type ?? "output",
+            args.subfolder ?? "",
+            // #1373 — the input dir legitimately holds workflow .json files.
+            // #2785 — still images use the 64 MB preview-source cap so
+            // max_preview_dimension can run instead of VIEW_TOO_LARGE at 32 MB.
+            { allowMedia: true, allowAttachment: true, allowJson: true, forInlinePreview: true },
+          );
 
-            // The bytes are already in hand at this point. Saving them is a SEPARATE
-            // operation that can fail on its own (EPERM/EACCES/ENOSPC/read-only volume),
-            // and its failure says nothing about the fetch. Reporting the whole call as an
-            // error there threw away a successfully retrieved image and invited a retry of
-            // the fetch that could never fix the disk problem (#768) — so the save is
-            // isolated and its outcome is DISCLOSED rather than allowed to fail the tool.
-            //
-            // RESOLUTION is inside the guarded region, not before it: `resolveImageSaveDir`
-            // calls `process.cwd()` for a relative save_dir, and cwd itself throws ENOENT
-            // when the launch directory has been deleted underneath us. Left outside, that
-            // throw would reach the outer catch and discard the fetched image — the same
-            // loss this block exists to prevent, one line earlier.
-            //
-            // `explicitDir` is the TRIMMED value actually used for resolution, so the
-            // message can never describe a whitespace-only save_dir as a directory the
-            // caller named (resolveImageSaveDir treats it as omitted).
-            const explicitDir = args.save_dir?.trim() || undefined;
-            const localFilename = basename(filename);
-            let savePath: string | undefined;
-            let saveError: string | undefined;
+          // The bytes are already in hand at this point. Saving them is a SEPARATE
+          // operation that can fail on its own (EPERM/EACCES/ENOSPC/read-only volume),
+          // and its failure says nothing about the fetch. Reporting the whole call as an
+          // error there threw away a successfully retrieved image and invited a retry of
+          // the fetch that could never fix the disk problem (#768) — so the save is
+          // isolated and its outcome is DISCLOSED rather than allowed to fail the tool.
+          //
+          // RESOLUTION is inside the guarded region, not before it: `resolveImageSaveDir`
+          // calls `process.cwd()` for a relative save_dir, and cwd itself throws ENOENT
+          // when the launch directory has been deleted underneath us. Left outside, that
+          // throw would reach the outer catch and discard the fetched image — the same
+          // loss this block exists to prevent, one line earlier.
+          //
+          // `explicitDir` is the TRIMMED value actually used for resolution, so the
+          // message can never describe a whitespace-only save_dir as a directory the
+          // caller named (resolveImageSaveDir treats it as omitted).
+          const explicitDir = args.save_dir?.trim() || undefined;
+          const localFilename = basename(filename);
+          let savePath: string | undefined;
+          let saveError: string | undefined;
+          try {
+            const saveDir = resolveImageSaveDir(args.save_dir);
+            savePath = join(saveDir, localFilename);
+            await mkdir(saveDir, { recursive: true });
+            await writeFile(savePath, Buffer.from(base64, "base64"));
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            // A default destination we can still NAME, even if resolution itself failed —
+            // never a remedy the caller cannot act on.
+            let fallbackDefault: string | undefined;
             try {
-              const saveDir = resolveImageSaveDir(args.save_dir);
-              savePath = join(saveDir, localFilename);
-              await mkdir(saveDir, { recursive: true });
-              await writeFile(savePath, Buffer.from(base64, "base64"));
-            } catch (err) {
-              const detail = err instanceof Error ? err.message : String(err);
-              // A default destination we can still NAME, even if resolution itself failed —
-              // never a remedy the caller cannot act on.
-              let fallbackDefault: string | undefined;
-              try {
-                fallbackDefault = defaultImageSaveDir();
-              } catch {
-                fallbackDefault = undefined;
-              }
-              saveError =
-                `NOT SAVED. The image was fetched from ComfyUI successfully, but ` +
-                (savePath
-                  ? `writing it to ${savePath} failed: ${detail}. `
-                  : `this process could not even work out where to put it: ${detail}. `) +
-                (explicitDir
-                  ? `The destination came from the save_dir argument you passed ` +
-                    `("${explicitDir}")` +
-                    // Drive-relative is checked FIRST: `C:out` is not `isAbsolute`, so the
-                    // generic relative branch would have claimed it resolved against this
-                    // process's working directory, when Windows actually uses the named
-                    // DRIVE's own working directory. Naming the wrong base is the same
-                    // defect as naming the wrong cause.
-                    (isDriveRelative(explicitDir)
-                      ? ` — a DRIVE-RELATIVE save_dir, so the part you did not give (the ` +
-                        `drive, or that drive's current directory) came from this process's ` +
-                        `state, not from your argument`
-                      : !isAbsolute(explicitDir)
-                        ? ` — a RELATIVE save_dir, resolved against this process's working directory`
-                        : "") +
-                    `. Retry with an absolute save_dir you can write to` +
-                    (fallbackDefault ? `, or omit save_dir to use the default ${fallbackDefault}.` : ".")
-                  : `That is the default destination${fallbackDefault ? ` (${fallbackDefault})` : ""}. ` +
-                    `Retry with an explicit absolute save_dir you can write to.`) +
-                ` Do NOT re-run the render — the output already exists on the server.`;
+              fallbackDefault = defaultImageSaveDir();
+            } catch {
+              fallbackDefault = undefined;
             }
+            saveError =
+              `NOT SAVED. The image was fetched from ComfyUI successfully, but ` +
+              (savePath
+                ? `writing it to ${savePath} failed: ${detail}. `
+                : `this process could not even work out where to put it: ${detail}. `) +
+              (explicitDir
+                ? `The destination came from the save_dir argument you passed ` +
+                  `("${explicitDir}")` +
+                  // Drive-relative is checked FIRST: `C:out` is not `isAbsolute`, so the
+                  // generic relative branch would have claimed it resolved against this
+                  // process's working directory, when Windows actually uses the named
+                  // DRIVE's own working directory. Naming the wrong base is the same
+                  // defect as naming the wrong cause.
+                  (isDriveRelative(explicitDir)
+                    ? ` — a DRIVE-RELATIVE save_dir, so the part you did not give (the ` +
+                      `drive, or that drive's current directory) came from this process's ` +
+                      `state, not from your argument`
+                    : !isAbsolute(explicitDir)
+                      ? ` — a RELATIVE save_dir, resolved against this process's working directory`
+                      : "") +
+                  `. Retry with an absolute save_dir you can write to` +
+                  (fallbackDefault ? `, or omit save_dir to use the default ${fallbackDefault}.` : ".")
+                : `That is the default destination${fallbackDefault ? ` (${fallbackDefault})` : ""}. ` +
+                  `Retry with an explicit absolute save_dir you can write to.`) +
+              ` Do NOT re-run the render — the output already exists on the server.`;
+          }
 
-            // Only images render inline; video/audio are save-to-disk only (#663).
-            if (!mimeType.toLowerCase().startsWith("image/")) {
-              // Nothing can be handed back inline for media, so an unsaved fetch really did
-              // deliver nothing — but the message still names the exact destination and a
-              // remedy that works from here, instead of a bare EPERM.
-              if (saveError) {
-                return {
-                  content: [{ type: "text" as const, text: `${saveError} (${mimeType})` }],
-                  isError: true,
-                };
-              }
+          // Only images render inline; video/audio are save-to-disk only (#663).
+          if (!mimeType.toLowerCase().startsWith("image/")) {
+            // Nothing can be handed back inline for media, so an unsaved fetch really did
+            // deliver nothing — but the message still names the exact destination and a
+            // remedy that works from here, instead of a bare EPERM.
+            if (saveError) {
               return {
-                content: [
-                  {
-                    type: "text" as const,
-                    text: `Saved to: ${savePath} (${mimeType}; not rendered inline)`,
-                  },
-                ],
+                content: [{ type: "text" as const, text: `${saveError} (${mimeType})` }],
+                isError: true,
               };
             }
-
-            // #1495 — BOUND THE INLINE PAYLOAD. An 8504×17008 render encoded to ~267 MB and
-            // blew the caller's 64 MB IPC frame, so a perfectly good output could not be
-            // looked at. The saved file above is untouched; only what goes on the wire is
-            // capped.
-            const bounded = await boundInlineImage(base64, mimeType, {
-              budgetBytes: args.max_preview_bytes,
-              maxDimension: args.max_preview_dimension,
-            });
-
-            // Could not be reduced: say so and keep the saved path, rather than emitting a
-            // payload that will fail in transport — where the error names a byte count and
-            // not the image, which is how the reporter ended up debugging their own
-            // workflow instead of this tool.
-            // The disk claim is conditional on the save actually having happened (codex).
-            // Telling someone their full-resolution file is "on disk — open it directly"
-            // after an EACCES save is the same class of defect as the inline failure this
-            // whole change is about: a confident sentence about something nobody checked.
-            const savedOnDisk = !saveError && savePath;
-            if (bounded.refused) {
-              return {
-                content: [
-                  {
-                    type: "text" as const,
-                    text:
-                      (saveError ? `${saveError} ` : `Saved to: ${savePath}. `) +
-                      `NOT rendered inline: ${bounded.refused.reason}. ` +
-                      (savedOnDisk
-                        ? `The full-resolution file is on disk and unaffected — open it ` +
-                          `directly, or re-run get_image with a smaller max_preview_dimension.`
-                        : `NOTHING was written locally either, so this image is not available ` +
-                          `here at all — fix the save destination above and retry, or re-run ` +
-                          `get_image with a smaller max_preview_dimension. The output is still ` +
-                          `intact on the ComfyUI server; do NOT re-run the render.`),
-                  },
-                ],
-              };
-            }
-
-            // A silently downscaled image is a worse failure than the one being fixed: an
-            // agent reads fine detail off it and reports confidently. So the preview
-            // ANNOUNCES itself, with the true dimensions and where the real file is.
-            const previewNote = bounded.preview
-              ? ` PREVIEW ONLY: the inline image was downscaled to ` +
-                `${bounded.preview.width}×${bounded.preview.height} because the original ` +
-                `(${bounded.preview.originalWidth}×${bounded.preview.originalHeight}, ` +
-                `~${Math.round(bounded.preview.originalEncodedBytes / 1_048_576)} MB encoded) ` +
-                `exceeds what can be sent inline.` +
-                // Every way the preview differs from the source gets said, not just the
-                // resize (codex). An agent that is told "downscaled" and hands back a
-                // verdict on a video's motion, or on 16-bit banding, was misled by an
-                // accurate-but-incomplete sentence.
-                (bounded.preview.sourceMayBeAnimated
-                  ? ` The source format can hold ANIMATION and this preview is a single still ` +
-                    `PNG — if it was animated you are seeing ONE frame, so do not judge motion, ` +
-                    `timing, or any later frame from it.`
-                  : "") +
-                (bounded.preview.recoded
-                  ? ` It was also re-encoded to 8-bit RGB PNG, so colour depth and colour space ` +
-                    `differ from the source — do not judge banding or colour accuracy from it.`
-                  : "") +
-                ` Do NOT judge fine detail, small text, or pixel-level artefacts from it — ` +
-                (savedOnDisk
-                  ? `read the full-resolution file at the path above for that.`
-                  : `and note the full-resolution file was NOT saved locally (see above), so ` +
-                    `re-fetch it once the save destination is fixed.`)
-              : "";
-
             return {
               content: [
                 {
                   type: "text" as const,
-                  text:
-                    (saveError
-                      ? `${saveError} The image itself is returned inline below.`
-                      : `Saved to: ${savePath}`) + previewNote,
-                },
-                {
-                  type: "image" as const,
-                  data: bounded.base64,
-                  mimeType: bounded.mimeType,
+                  text: `Saved to: ${savePath} (${mimeType}; not rendered inline)`,
                 },
               ],
             };
           }
 
+          // #1495 — BOUND THE INLINE PAYLOAD. An 8504×17008 render encoded to ~267 MB and
+          // blew the caller's 64 MB IPC frame, so a perfectly good output could not be
+          // looked at. The saved file above is untouched; only what goes on the wire is
+          // capped.
+          const bounded = await boundInlineImage(base64, mimeType, {
+            budgetBytes: args.max_preview_bytes,
+            maxDimension: args.max_preview_dimension,
+          });
+
+          // Could not be reduced: say so and keep the saved path, rather than emitting a
+          // payload that will fail in transport — where the error names a byte count and
+          // not the image, which is how the reporter ended up debugging their own
+          // workflow instead of this tool.
+          // The disk claim is conditional on the save actually having happened (codex).
+          // Telling someone their full-resolution file is "on disk — open it directly"
+          // after an EACCES save is the same class of defect as the inline failure this
+          // whole change is about: a confident sentence about something nobody checked.
+          const savedOnDisk = !saveError && savePath;
+          if (bounded.refused) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text:
+                    (saveError ? `${saveError} ` : `Saved to: ${savePath}. `) +
+                    `NOT rendered inline: ${bounded.refused.reason}. ` +
+                    (savedOnDisk
+                      ? `The full-resolution file is on disk and unaffected — open it ` +
+                        `directly, or re-run get_image with a smaller max_preview_dimension.`
+                      : `NOTHING was written locally either, so this image is not available ` +
+                        `here at all — fix the save destination above and retry, or re-run ` +
+                        `get_image with a smaller max_preview_dimension. The output is still ` +
+                        `intact on the ComfyUI server; do NOT re-run the render.`),
+                },
+              ],
+            };
+          }
+
+          // A silently downscaled image is a worse failure than the one being fixed: an
+          // agent reads fine detail off it and reports confidently. So the preview
+          // ANNOUNCES itself, with the true dimensions and where the real file is.
+          const previewNote = bounded.preview
+            ? ` PREVIEW ONLY: the inline image was downscaled to ` +
+              `${bounded.preview.width}×${bounded.preview.height} because the original ` +
+              `(${bounded.preview.originalWidth}×${bounded.preview.originalHeight}, ` +
+              `~${Math.round(bounded.preview.originalEncodedBytes / 1_048_576)} MB encoded) ` +
+              `exceeds what can be sent inline.` +
+              // Every way the preview differs from the source gets said, not just the
+              // resize (codex). An agent that is told "downscaled" and hands back a
+              // verdict on a video's motion, or on 16-bit banding, was misled by an
+              // accurate-but-incomplete sentence.
+              (bounded.preview.sourceMayBeAnimated
+                ? ` The source format can hold ANIMATION and this preview is a single still ` +
+                  `PNG — if it was animated you are seeing ONE frame, so do not judge motion, ` +
+                  `timing, or any later frame from it.`
+                : "") +
+              (bounded.preview.recoded
+                ? ` It was also re-encoded to 8-bit RGB PNG, so colour depth and colour space ` +
+                  `differ from the source — do not judge banding or colour accuracy from it.`
+                : "") +
+              ` Do NOT judge fine detail, small text, or pixel-level artefacts from it — ` +
+              (savedOnDisk
+                ? `read the full-resolution file at the path above for that.`
+                : `and note the full-resolution file was NOT saved locally (see above), so ` +
+                  `re-fetch it once the save destination is fixed.`)
+            : "";
+
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text:
+                  (saveError
+                    ? `${saveError} The image itself is returned inline below.`
+                    : `Saved to: ${savePath}`) + previewNote,
+              },
+              {
+                type: "image" as const,
+                data: bounded.base64,
+                mimeType: bounded.mimeType,
+              },
+            ],
+          };
+
+};
+
+        switch (args.action) {
+          // ── GET (fetch by filename over /view, save to disk) ───────────────
+          case "get": {
+            return await runGetByFilename(false);
+          }
+
           // ── VIEW (inline a registered asset's pixels) ──────────────────────
           case "view": {
+            const supplied = [args.asset_id, args.asset_ids, args.filename].filter(
+              (v) => v !== undefined,
+            ).length;
+            if (supplied !== 1) {
+              throw new Error(
+                'get_image action:"view" requires `asset_id`, `asset_ids`, or `filename` (provide exactly one).',
+              );
+            }
+            if (args.filename !== undefined) {
+              return await runGetByFilename(true);
+            }
             const options = {
               budgetBytes: args.max_preview_bytes,
               maxDimension: args.max_preview_dimension,
             };
             if (args.asset_ids !== undefined) {
-              if (args.asset_id !== undefined) {
-                throw new Error('get_image action:"view" requires exactly one of asset_id or asset_ids.');
-              }
               return await viewAssetBatch(args.asset_ids, options);
             }
             const assetId = requireField(
               args.asset_id,
               "view",
               "asset_id",
-              'one registered image, or pass asset_ids for a batch',
+              'one registered image, pass asset_ids for a batch, or pass filename directly',
             );
             return options.budgetBytes === undefined && options.maxDimension === undefined
               ? await viewAssetImage(assetId)

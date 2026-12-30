@@ -310,7 +310,7 @@ export function formatHistoryEntry(
   return lines.join("\n");
 }
 
-const HISTORY_ACTIONS = ["list", "diagnose", "stats", "suggest"] as const;
+const HISTORY_ACTIONS = ["list", "diagnose", "stats", "suggest", "active"] as const;
 
 /**
  * `get_system_stats (action:"logs")` — what the retired `get_system_stats (action:"logs")` tool did
@@ -325,6 +325,8 @@ const HISTORY_ACTIONS = ["list", "diagnose", "stats", "suggest"] as const;
 export async function getLogsAction(args: {
   max_lines?: number;
   keyword?: string;
+  source?: "buffer" | "file";
+  include_progress?: boolean;
 }): Promise<CallToolResult> {
   // #1223 — the keyword filter and the tail are handed to getLogs so they run on
   // the RAW log, BEFORE redaction. Filtering here meant matching against text the
@@ -333,18 +335,88 @@ export async function getLogsAction(args: {
   // right there. Selection and redaction have to happen in that order, and the
   // only way to guarantee it is to not have the raw lines here at all.
   const maxLines = args.max_lines ?? 100;
-  const lines = await getLogs({ keyword: args.keyword, maxLines });
+  const source = args.source ?? "buffer";
+  const opts: Parameters<typeof getLogs>[0] = { keyword: args.keyword, maxLines };
+  if (args.source !== undefined) opts.source = args.source;
+  if (args.include_progress !== undefined) opts.includeProgress = args.include_progress;
+  const lines = await getLogs(opts);
 
   // Strip ANSI escape codes for readability
   const clean = lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
 
-  const text =
-    clean.length === 0
-      ? `No log lines found${args.keyword ? ` matching \"${args.keyword}\"` : ""}.`
-      : clean.join("\n");
+  let text: string;
+  if (clean.length > 0) {
+    text = clean.join("\n");
+  } else {
+    const head = `No log lines found${args.keyword ? ` matching "${args.keyword}"` : ""}.`;
+    text =
+      source === "file"
+        ? `${head} Searched source:file (on-disk comfyui.log tail, not just the in-memory ring buffer), so older lines already pushed out of /internal/logs are still covered here.`
+        : `${head} Searched only ComfyUI's in-memory ring buffer (/internal/logs, capacity ~300 records), which sampling progress bars and prints overwrite quickly. This is NOT proof the log never contained it: pass source:"file" to search comfyui.log on disk.`;
+  }
 
   return { content: [{ type: "text" as const, text }] };
 }
+
+export async function activeHistoryAction(): Promise<CallToolResult> {
+  const { getJobStatus } = await import("../services/queue-manager.js");
+  const { JobWatcher } = await import("../services/job-watcher.js");
+  const now = Date.now();
+  const recent = JobWatcher.listRecentWatched();
+  const jobs = await Promise.all(
+    recent.map(async (entry) => {
+      const ageSeconds = Math.round(((now - entry.startTime) / 1000) * 10) / 10;
+      try {
+        const status = await getJobStatus(entry.promptId);
+        return {
+          prompt_id: entry.promptId,
+          watched_active: entry.active,
+          age_seconds: ageSeconds,
+          state: status.done
+            ? status.status_str ?? "done"
+            : status.running
+              ? "running"
+              : status.pending
+                ? "pending"
+                : status.found === false
+                  ? "not_found"
+                  : "unknown",
+          running: status.running,
+          pending: status.pending,
+          done: status.done,
+        };
+      } catch (err) {
+        return {
+          prompt_id: entry.promptId,
+          watched_active: entry.active,
+          age_seconds: ageSeconds,
+          state: "status_check_failed",
+          status_error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }),
+  );
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(
+          {
+            count: jobs.length,
+            jobs,
+            note:
+              jobs.length === 0
+                ? 'No prompt IDs recorded by this MCP process yet. Note that prompt IDs do NOT survive an MCP server restart; use get_history (action:"list") for ComfyUI-side execution history.'
+                : 'Prompt IDs submitted via this MCP process (newest submission first, up to 50, kept even after completion or after a client-side wait timeout). Do NOT re-enqueue a prompt that is running or pending; poll with get_history (action:"list", prompt_id) or queue (action:"status", prompt_id).',
+          },
+          null,
+          2,
+        ),
+      },
+    ],
+  };
+}
+
 // A history summary can omit older IDs. Let the agent page through the
 // connected server's history without bringing full prompts, filenames,
 // arbitrary output text or tracebacks into the conversation.
@@ -377,12 +449,13 @@ export function registerDiagnosticsTools(server: McpServer): void {
       '- action:"list" — Execution history for a ComfyUI prompt: status, timing, cached nodes, and output details (media filenames for get_image action:\"get\"). Also carries the raw error/traceback. To diagnose WHY a run FAILED or what is missing, prefer action:"diagnose" — it returns the same failure info PLUS missing models (with the file + widget) and missing node types, which this action does not. Use action:"list" when you need the run\'s OUTPUTS or timing for a specific prompt_id. Set ids_only:true to page through prompt IDs, statuses and finish times on the connected server.\n' +
       '- action:"diagnose" — WHY DID MY RENDER FAIL / WHAT IS MISSING? Explains a failed run in ONE call, without needing a canvas — the headless counterpart to the panel\'s panel_get_errors ("why is this red?"), so mobile/remote sessions get the same answer. Returns: the failed node (id, type) with its `exception_type` + message and a trimmed traceback; **missing_models** (the exact model file that is not installed and the widget holding it — feed the filename to download_model action:\'search_civitai\', then action:\'download_civitai\' — or action:\'search\' then action:\'download\' — to fix it); **missing_node_types** (node classes this install lacks — feed to search_custom_nodes, then install_custom_node); and any other per-input validation errors. Call this whenever a run fails, an enqueue is rejected, or the user asks what is missing — instead of guessing from raw logs. With no prompt_id it diagnoses the most recent FAILED run (falling back to the most recent run). Read-only.\n' +
       '- action:"stats" — Statistics from this MCP server\'s LOCAL generation-history database (populated as you run workflows; NOT from ComfyUI, and not the same source as action:"list"): total generations, count of unique sampler/scheduler/steps/CFG combos, a per-model-family breakdown, and the most-reused settings. Read-only; works without a running ComfyUI. Returns empty stats until you have generated images. For concrete recommended settings rather than aggregate counts, use action:"suggest".\n' +
-      '- action:"suggest" — Recommend concrete, proven sampler/scheduler/steps/CFG (and denoise/shift/LoRA) settings derived from that same LOCAL generation-history database. Read-only and works without a running ComfyUI. Narrow results by `model_family`, `lora_hash`, or a name `search`; with no filter it returns the top settings across all history. Returns a ranked list with each combo\'s reuse count, or a "no history" message until you have generated images. Use this for ready-to-apply values; use action:"stats" for aggregate counts and breakdowns rather than specific suggestions.',
+      '- action:"suggest" — Recommend concrete, proven sampler/scheduler/steps/CFG (and denoise/shift/LoRA) settings derived from that same LOCAL generation-history database. Read-only and works without a running ComfyUI. Narrow results by `model_family`, `lora_hash`, or a name `search`; with no filter it returns the top settings across all history. Returns a ranked list with each combo\'s reuse count, or a "no history" message until you have generated images. Use this for ready-to-apply values; use action:"stats" for aggregate counts and breakdowns rather than specific suggestions.\n' +
+      '- action:"active" - Recover prompt IDs submitted by THIS MCP process (currently watched plus up to 50 recent submissions, kept after completion too). Returns live running/pending/done state for each prompt. Use this when an enqueue wait timed out and dropped prompt_id, BEFORE considering any re-enqueue.',
     {
       action: z
         .enum(HISTORY_ACTIONS)
         .describe(
-          'Which history view to return. "list" and "diagnose" read ComfyUI\'s execution history and take an optional `prompt_id`; "stats" and "suggest" read this server\'s own local generation-settings database and take `model_family` (plus `lora_hash`/`search`/`limit` for "suggest"). No action requires any other field.',
+          'Which history view to return. "list" and "diagnose" read ComfyUI\'s execution history and take an optional `prompt_id`; "active" lists prompt IDs recently submitted by this MCP process (takes no `prompt_id`); "stats" and "suggest" read this server\'s own local generation-settings database and take `model_family` (plus `lora_hash`/`search`/`limit` for "suggest"). No action requires any other field.',
         ),
       prompt_id: z
         .string()
@@ -531,6 +604,8 @@ export function registerDiagnosticsTools(server: McpServer): void {
 
             return { content: [{ type: "text", text: lines.join("\n") }] };
           }
+          case "active":
+            return await activeHistoryAction();
           case "stats":
             return await generationStatsAction({ model_family: args.model_family });
           case "suggest":

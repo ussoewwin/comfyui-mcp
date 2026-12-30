@@ -101,10 +101,12 @@ describe("get_system_stats registration", () => {
     };
     expect(Object.keys(json.properties ?? {}).sort()).toEqual([
       "action",
+      "include_progress",
       "keyword",
       "max_lines",
       "model_categories",
       "recent_errors",
+      "source",
     ]);
     expect(json.properties?.action.enum?.slice().sort()).toEqual(["health", "logs", "stats"]);
     // Only `action` can be required. Nothing else on this tool is required by
@@ -172,7 +174,8 @@ describe("get_system_stats actions call the same services with the same argument
   it('action:"logs" reports the keyword back when nothing matched', async () => {
     mocks.getLogs.mockResolvedValueOnce([]);
     const res = await call({ action: "logs", keyword: "traceback" });
-    expect(text(res)).toBe('No log lines found matching "traceback".');
+    expect(text(res)).toContain('No log lines found matching "traceback".');
+    expect(text(res)).toContain('source:"file"');
   });
 
   it('action:"health" forwards the two health options under their service names', async () => {
