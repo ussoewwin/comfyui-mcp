@@ -4,26 +4,6 @@ All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/) and the format follows
 [Keep a Changelog](https://keepachangelog.com/).
 
-## [1.3.5] - 2026-12-31
-
-### MCP
-
-#### Changed
-- On Windows, `restart_comfyui` (`action: "restart"`) now tries a ComfyUI-Manager HTTP reboot first for a local headless install, instead of refusing outright. ComfyUI-Manager re-executes ComfyUI in place (`os.execv`), so no process is spawned by MCP and the `#2947` containment rule is preserved. Only when no Manager reboot route can be dispatched (route absent, HTTP 403, target changed, or extra launch flags that an in-place reboot cannot replay) does it refuse without stopping, carrying the Manager failure reason. `action: "status"` and the tool header now describe this path (route `comfyui-manager-windows`, evidence `unverified-manager-endpoint`).
-- `get_system_stats` (`action: "logs"`) `keyword` filtering works as documented: a non-empty `keyword` result means the substring is present in the fetched buffer/file; an empty result means it is not. Because `source: "buffer"` reads only the in-memory ring buffer (capacity ~300 records), retry with `source: "file"` when an expected line is not found.
-- The `manager-restart` skill now treats MCP `restart_comfyui` (`action: "restart"`) as the primary path, with the manual HTTP reboot retained as a fallback for older MCP builds or a `stopped: false` result.
-
-#### Fixed
-- None.
-
-### Tests
-
-#### Changed
-- `restart-windows-direct-launch.test.ts` (3 new cases): Manager HTTP reboot dispatch succeeds without kill or spawn, HTTP 403 falls back to refusal without stopping, and additional launch flags bypass the Manager reboot path. Two existing tests updated to model a Manager-less server.
-- `restart-live-first.test.ts` and `restart-relaunch-lifecycle.test.ts`: fetch mocks updated to return 404 for Manager reboot routes so the new Windows path does not absorb the restart.
-
-Release notes: [v1.3.5](https://github.com/ussoewwin/comfyui-mcp/releases/tag/v1.3.5)
-
 ## [1.3.4] - 2026-12-29
 
 ### MCP
