@@ -6603,17 +6603,52 @@ export async function restartComfyUI(
   // above, so a launch that could not be rebuilt anyway still says why.
   if (IS_WIN) {
     const hint = recoveryHint(info);
+    // On Windows a plain Python install cannot be relaunched by a direct spawn
+    // from this process (#2947), which used to make every headless restart
+    // refuse even when ComfyUI-Manager offers an in-place HTTP reboot that
+    // re-execs the server itself (manager_server.py's `os.execv`) without MCP
+    // spawning a child. Try that path FIRST, keeping the direct spawn refused.
+    // Additional launch flags cannot be replayed by an in-place Manager reboot,
+    // so a flagged restart never falls into this branch silently.
+    const managerAttempt =
+      additionalFlags.length === 0
+        ? await restartViaManagerReboot({
+            label: "Windows Manager reboot",
+            prior: { argv: info.argv, generation: infoGeneration },
+            stillWanted: options.stillWanted,
+          })
+        : null;
+    // `startup: "not-attempted"` with `stopped: false` is restartViaManagerReboot's
+    // proof that NO reboot was dispatched (target fence, absent route, or 403
+    // security refusal) and the server is still running untouched. Only then
+    // fall back to the classic refusal, carrying the Manager failure reason.
+    if (
+      !managerAttempt ||
+      (!managerAttempt.stopped && managerAttempt.startup === "not-attempted")
+    ) {
+      return {
+        stopped: false,
+        started: false,
+        startup: "not-attempted",
+        restart_hint: hint,
+        message:
+          `Refusing to restart: ${WINDOWS_DIRECT_LAUNCH_REFUSAL} ComfyUI was left running ` +
+          "(not stopped) so you don't lose the server. Restart it from whatever launched it, " +
+          "or set COMFYUI_RESTART_COMMAND to a command that restarts it outside this process." +
+          (managerAttempt
+            ? ` ComfyUI-Manager HTTP reboot was also not triggered: ${managerAttempt.message}`
+            : additionalFlags.length > 0
+              ? ` Additional launch flags (${additionalFlags.join(", ")}) cannot be applied by a ComfyUI-Manager in-place reboot, so the Manager fallback was not used.`
+              : "") +
+          describeRecovery(hint),
+        listener_ownership: unclassifiedOwnership(),
+      };
+    }
     return {
-      stopped: false,
-      started: false,
-      startup: "not-attempted",
-      restart_hint: hint,
+      ...managerAttempt,
       message:
-        `Refusing to restart: ${WINDOWS_DIRECT_LAUNCH_REFUSAL} ComfyUI was left running ` +
-        "(not stopped) so you don't lose the server. Restart it from whatever launched it, " +
-        "or set COMFYUI_RESTART_COMMAND to a command that restarts it outside this process." +
-        describeRecovery(hint),
-      listener_ownership: unclassifiedOwnership(),
+        managerAttempt.message +
+        " (Restarted through ComfyUI-Manager's HTTP reboot on Windows; MCP spawned no process.)",
     };
   }
 
@@ -7101,6 +7136,8 @@ type LifecycleAnswer = "yes" | "no" | "unknown";
 
 /** What would bring ComfyUI back after action:"restart" stops it. */
 type RestartEvidence =
+  /** Windows Manager HTTP reboot is attempted first; its route is not probed by this read-only status. */
+  | "unverified-manager-endpoint"
   /** A live Desktop shell was identified above the server (#814). */
   | "verified-supervisor"
   /** The process tree could not be read; Desktop launch arguments were (#1647). */
@@ -7146,6 +7183,7 @@ interface LifecycleStatus {
       | "configured-command"
       | "comfyui-manager-proxy"
       | "comfyui-manager-desktop"
+      | "comfyui-manager-windows"
       | "kill-relaunch"
       | "none";
     /** Would action:"restart" dispatch anything, or refuse before stopping? */
@@ -7363,7 +7401,16 @@ export async function describeLifecycleStatus(): Promise<LifecycleStatus> {
           reason: [full.reason, full.advice].filter(Boolean).join(" "),
         }
       : IS_WIN
-        ? { route: "none", will_attempt: "no", evidence: "none", reason: WINDOWS_DIRECT_LAUNCH_REFUSAL }
+        ? {
+            route: "comfyui-manager-windows",
+            will_attempt: "unknown",
+            evidence: "unverified-manager-endpoint",
+            reason:
+              "restart tries a ComfyUI-Manager HTTP reboot first (re-execs in place, MCP spawns nothing). " +
+              "Only if that reboot cannot be dispatched (route absent or refused) does it refuse without " +
+              "stopping, with: " +
+              WINDOWS_DIRECT_LAUNCH_REFUSAL,
+          }
         : {
             route: "kill-relaunch",
             will_attempt: "yes",
@@ -7384,7 +7431,9 @@ export async function describeLifecycleStatus(): Promise<LifecycleStatus> {
   const restartPart =
     restart.will_attempt === "yes"
       ? `restart goes through ${restart.route} (${restart.evidence})`
-      : "restart would refuse without stopping anything";
+      : restart.will_attempt === "unknown"
+        ? `restart would attempt ${restart.route} (${restart.evidence})`
+        : "restart would refuse without stopping anything";
   return {
     ...base,
     auto_restart: supervisorResult(info),

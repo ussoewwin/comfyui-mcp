@@ -181,6 +181,29 @@ function rebootsSent(fetchSpy: ReturnType<typeof vi.fn>): string[] {
   return fetchSpy.mock.calls.map((c) => String(c[0])).filter((url) => /reboot/i.test(url));
 }
 
+/**
+ * A server with NO Manager reboot routes: /system_stats answers 200, while every
+ * reboot route and Manager version probe answers 404. Models a Windows install
+ * without ComfyUI-Manager (or with its reboot routes absent).
+ */
+function stubFetchWithoutManagerReboot(): ReturnType<typeof vi.fn> {
+  const fetchSpy = vi.fn(async (input: unknown) => {
+    const pathname = new URL(String(input)).pathname;
+    if (pathname.endsWith("/system_stats")) {
+      return new Response(JSON.stringify({ system: { argv: SERVER_ARGV } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("Not Found", {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+  return fetchSpy;
+}
+
 /** An ordinary portable install whose relaunch command validates on disk. */
 function pythonInstall(processArgv = [PY, ...SERVER_ARGV], fidelity: "exact" | "flattened" = "exact"): void {
   hoisted.getSystemStats.mockResolvedValue({ system: { argv: SERVER_ARGV } });
@@ -298,28 +321,113 @@ describe('restart_comfyui (action:"start") on Windows refuses every direct launc
 });
 
 describe('restart_comfyui (action:"restart") on Windows never stops what it cannot bring back (#2947)', () => {
-  it("refuses the headless kill+relaunch BEFORE killing anything", async () => {
+  it("refuses the headless kill+relaunch BEFORE killing anything when Manager reboot is unavailable", async () => {
     pythonInstall();
-    const fetchSpy = stubFetch();
+    const fetchSpy = stubFetchWithoutManagerReboot();
 
     const res = await restartComfyUI();
 
     expect(killsIssued()).toEqual([]);
     expect(hoisted.spawn).not.toHaveBeenCalled();
-    expect(rebootsSent(fetchSpy)).toEqual([]);
+    expect(rebootsSent(fetchSpy).length).toBeGreaterThan(0);
     expect(res.stopped).toBe(false);
     expect(res.started).toBe(false);
     expect(res.startup).toBe("not-attempted");
     expect(res.message).toMatch(/^Refusing to restart:/);
     expect(res.message).toMatch(REFUSAL);
-    expect(res.message).toMatch(/left running \(not stopped\)/i);
+    expect(res.message).toContain("left running (not stopped)");
+    expect(res.message).toContain("ComfyUI-Manager HTTP reboot was also not triggered");
     expect(res.restart_hint?.server_argv).toEqual(SERVER_ARGV);
+  });
+
+  it("restarts a headless Windows Python install via Manager HTTP reboot (405 then connection drop), never killing or spawning from MCP", async () => {
+    pythonInstall();
+    // Reproduce the live Windows Manager flow: /v2/manager/reboot gives 405,
+    // GET /manager/reboot gives 405, and POST /manager/reboot drops the connection
+    // (curl rc=56 equivalent, os.execv restarting before responding).
+    const fetchSpy = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname.endsWith("/v2/manager/reboot")) {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      if (url.pathname.endsWith("/manager/reboot")) {
+        if (method === "POST") {
+          throw new Error("fetch failed");
+        }
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      return new Response(JSON.stringify({ system: { argv: SERVER_ARGV } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const res = await restartComfyUI();
+
+    const rebootCalls = fetchSpy.mock.calls
+      .map((c) => String(c[0]).toLowerCase())
+      .filter((u) => u.includes("manager/reboot"));
+    expect(rebootCalls.some((u) => u.includes("/v2/manager/reboot"))).toBe(true);
+    expect(rebootCalls.some((u) => u.endsWith("/manager/reboot"))).toBe(true);
+    expect(killsIssued()).toEqual([]);
+    expect(hoisted.spawn).not.toHaveBeenCalled();
+    expect(res.stopped).toBe(true);
+    expect(res.ready).toBe(true);
+    expect(res.message).not.toContain("Refusing to restart");
+    expect(res.message).toContain("Windows Manager reboot");
+    expect(res.message).toContain("MCP spawned no process");
+  });
+
+  it("falls back to the classic refusal WITHOUT stopping anything when Manager reboot is forbidden (HTTP 403)", async () => {
+    pythonInstall();
+    const fetchSpy = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes("/manager/reboot")) {
+        return new Response(JSON.stringify({ error: "security_level" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ system: { argv: SERVER_ARGV } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const res = await restartComfyUI();
+
+    expect(rebootsSent(fetchSpy).length).toBeGreaterThan(0);
+    expect(killsIssued()).toEqual([]);
+    expect(hoisted.spawn).not.toHaveBeenCalled();
+    expect(res.stopped).toBe(false);
+    expect(res.started).toBe(false);
+    expect(res.startup).toBe("not-attempted");
+    expect(res.message).toMatch(/^Refusing to restart:/);
+    expect(res.message).toMatch(REFUSAL);
+    expect(res.message).toContain("forbids it");
+    expect(res.restart_hint?.server_argv).toEqual(SERVER_ARGV);
+  });
+
+  it("does NOT silently apply additionalFlags through Manager reboot (refuses without rebooting)", async () => {
+    pythonInstall();
+    const fetchSpy = stubFetch();
+
+    const res = await restartComfyUI({ additionalFlags: ["--use-sage-attention"] });
+
+    expect(rebootsSent(fetchSpy)).toEqual([]);
+    expect(killsIssued()).toEqual([]);
+    expect(hoisted.spawn).not.toHaveBeenCalled();
+    expect(res.stopped).toBe(false);
+    expect(res.startup).toBe("not-attempted");
   });
 
   it("#2693 retains the observed portable invocation without promising a direct restart", async () => {
     const launch = [PY, "-s", MAIN, "--windows-standalone-build", "--port", "8188"];
     pythonInstall(launch);
-    stubFetch();
+    stubFetchWithoutManagerReboot();
     const res = await restartComfyUI();
 
     expect(res.restart_hint).toMatchObject({
@@ -341,7 +449,7 @@ describe('restart_comfyui (action:"restart") on Windows never stops what it cann
     ["out-of-order script arguments", [PY, MAIN, "8188", "--port"], "exact"],
   ] as const)("#2693 keeps only server evidence for an %s", async (_, args, fidelity) => {
     pythonInstall([...args], fidelity);
-    stubFetch();
+    stubFetchWithoutManagerReboot();
     const res = await restartComfyUI();
     expect(res.restart_hint?.server_argv).toEqual(SERVER_ARGV);
     expect(res.restart_hint?.process_argv).toBeUndefined();
@@ -566,12 +674,17 @@ describe('restart_comfyui (action:"status") on Windows is read-only and truthful
     expect(status.stop.restart_hint?.server_argv).toEqual(SERVER_ARGV);
     expect(status.stop.restart_hint?.process_argv).toEqual([PY, ...SERVER_ARGV]);
     expect(status.stop.restart_hint?.environment_verified).toBe(false);
-    expect(status.restart).toMatchObject({ route: "none", will_attempt: "no", evidence: "none" });
+    expect(status.restart).toMatchObject({
+      route: "comfyui-manager-windows",
+      will_attempt: "unknown",
+      evidence: "unverified-manager-endpoint",
+    });
+    expect(status.restart.reason).toContain("ComfyUI-Manager HTTP reboot");
     expect(status.restart.reason).toMatch(REFUSAL);
     expect(status.auto_restart.supported).toBe(false);
     expect(status.limits.join(" ")).toMatch(/comfy_cli/);
     expect(status.summary).toMatch(/MANUAL recovery/);
-    expect(status.summary).toMatch(/restart would refuse/);
+    expect(status.summary).toContain("restart would attempt comfyui-manager-windows");
     expectNoEffects(fetchSpy);
     expect(__processControlTestHooks.getLastProcessInfo()).toBe(savedBefore);
   });

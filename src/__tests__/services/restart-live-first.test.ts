@@ -505,7 +505,19 @@ describe("restart_comfyui — live-first script resolution (#476, #426)", () => 
       }));
       mockLivePortThenFree();
       mockSpawn.mockImplementation(() => new FakeChild());
-      vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true }) as Response));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: unknown) => {
+          const pathname = new URL(String(input)).pathname;
+          if (pathname.includes("/manager/reboot")) {
+            return new Response("Not Found", { status: 404 });
+          }
+          return new Response(JSON.stringify({ system: { argv: ["main.py", "--port", "8188"] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }),
+      );
       const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
 
       const preflight = await pc.preflightLocalRestart();
@@ -558,7 +570,19 @@ describe("restart_comfyui — live-first script resolution (#476, #426)", () => 
       }));
       mockLivePortThenFree();
       mockSpawn.mockImplementation(() => new FakeChild());
-      vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true }) as Response));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: unknown) => {
+          const pathname = new URL(String(input)).pathname;
+          if (pathname.includes("/manager/reboot")) {
+            return new Response("Not Found", { status: 404 });
+          }
+          return new Response(JSON.stringify({ system: { argv: ["main.py", "--port", "8188"] } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }),
+      );
       const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
 
       const preflight = await pc.preflightLocalRestart();

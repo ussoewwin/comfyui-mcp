@@ -36,7 +36,7 @@ export function registerProcessControlTools(server: McpServer): void {
       action: z
         .enum(["restart", "start", "stop", "status"])
         .describe(
-          'Which process operation to perform. None of them takes any other parameter. "restart" stops and relaunches in one call (and is the only action that also works against a remote/tunnelled ComfyUI); "start" relaunches from the info a previous "stop" saved (never on Windows); "stop" kills the running process tree; "status" is read-only and changes nothing — call it before "stop".',
+          'Which process operation to perform. None of them takes any other parameter. "restart" stops and relaunches in one call (on Windows MCP never spawns the process itself; restart first tries a ComfyUI-Manager HTTP reboot and only falls back to refusing without stopping when no Manager reboot route is available; also works against a remote/tunnelled ComfyUI); "start" relaunches from the info a previous "stop" saved (never on Windows); "stop" kills the running process tree; "status" is read-only and changes nothing — call it before "stop".',
         ),
     },
     async (args) => {

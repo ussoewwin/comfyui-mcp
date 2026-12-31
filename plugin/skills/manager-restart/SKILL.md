@@ -1,22 +1,31 @@
 ---
 name: manager-restart
-description: Restart ComfyUI through ComfyUI-Manager (reboot API) on Windows, where restart_comfyui (action "restart") is intentionally refused for local manual-start processes. Use whenever live code changes must be loaded without stop+start or spawning a new process manually.
+description: Restart ComfyUI via ComfyUI-Manager (reboot API) without spawning a process manually. Primary path is MCP restart_comfyui (action "restart"), which runs the Manager HTTP reboot internally on Windows in this fork; manual HTTP fallback applies when an older MCP build is running or restart_comfyui returns stopped:false.
 ---
 
 # Restart ComfyUI via ComfyUI-Manager (Manager Reboot)
 
-Use this skill when ComfyUI must be restarted to load updated code or custom nodes and `restart_comfyui` (action: "restart") is refused, especially on local Windows installs started manually (for example via `run_nvidia_gpu.bat` or `python main.py`).
+Use this skill when ComfyUI must be restarted to load updated code or custom nodes without calling `action: "stop"` or spawning a new process by hand, especially on local Windows installs started manually (for example via `run_nvidia_gpu.bat` or `python main.py`).
 
-## Why `restart_comfyui` refuses on Windows (by design, not a bug)
+## Primary path: MCP restart_comfyui (action "restart")
 
-`restart_comfyui` with `action: "restart"` is intentionally refused for local, non-Desktop, non-proxy processes on Windows (`src/services/process-control.ts`, guard introduced in commit `d36a05c3`, issue #2990). It is a deliberate containment rule.
+1. Confirm the queue is idle via MCP `queue` (`action: "list"` -> `running: 0`, `pending: 0`).
+2. Call MCP `restart_comfyui` with `action: "restart"` ONCE.
 
-- Refusal shape: `stopped: false`, `started: false`, `message` starting with `Refusing to restart: On Windows, restart_comfyui does not launch ComfyUI itself ...`. Nothing is stopped.
-- Reason: a process spawned by the MCP server on Windows stays inside the agent's process tree even with `detached` + `unref()`. Later agent teardown or `taskkill /T` can kill ComfyUI along with the agent.
-- Built-in `restart` avoids this refusal only when one of these holds:
-  - `COMFYUI_RESTART_COMMAND` is set in the MCP server's environment at startup (read from `process.env`, not from a config file), or
-  - A Manager reboot branch is reached: remote target (`isRemoteMode()`), a verified EZi/CEI proxy, or a supervised ComfyUI Desktop instance (`isDesktopApp`).
-- `action: "stop"` DOES stop the server on Windows even though `action: "start"` and `action: "restart"` cannot bring it back. Never call `stop` expecting a follow-up start.
+On this fork's updated `src/services/process-control.ts`, the Windows (`IS_WIN`) branch of `restartComfyUI` calls `restartViaManagerReboot` first (when no additional launch flags are requested), so a headless Python install with ComfyUI-Manager restarts through the Manager HTTP reboot automatically. MCP never spawns a child process for this path (`#2947` direct-spawn containment is preserved); ComfyUI-Manager re-executes ComfyUI in place (`os.execv`).
+
+What `restartViaManagerReboot` handles for you (do not repeat by hand after a successful MCP restart):
+- Route selection (`/v2/manager/reboot` then `/manager/reboot`), JSON `Content-Type`, and treating a connection drop (curl exit 56 equivalent) as an expected unacknowledged dispatch.
+- Readiness polling, followed by `resetClient()`, `resetObjectInfoCache()`, and `resetManagerApiCache()` inside MCP, so a follow-up `node_info` already queries the fresh server.
+
+When to use the manual HTTP fallback instead (the procedure further below):
+- `restart_comfyui` (`action: "restart"`) returns `stopped: false` (for example: no Manager reboot route exists, Manager returned HTTP 403 `manager-security`, or the configured target changed). Read its `message` verbatim; do not loop retrying it.
+- The running MCP server process has NOT reloaded this updated code yet (it was started before the build). In that case the old `IS_WIN` refusal still runs and returns `stopped: false` with `Refusing to restart: On Windows, restart_comfyui does not launch ComfyUI itself ...`; use the manual HTTP fallback once rather than spawning anything by hand.
+- Other existing early branches of `restartComfyUI` still apply and take precedence: `COMFYUI_RESTART_COMMAND` if set, a verified EZi/CEI proxy, a supervised ComfyUI Desktop instance (via Manager), or remote targets.
+
+Unchanged Windows rules:
+- `action: "start"` never launches a new process directly on Windows.
+- `action: "stop"` DOES stop the server on Windows and `action: "start"` cannot bring it back. Never call `stop` expecting a follow-up start.
 
 ## Never do these (they break servers, they are not restarts)
 
@@ -32,7 +41,9 @@ Use the base URL of the ComfyUI server you are managing (`<BASE_URL>`), not a ha
 - Default local instance: `http://127.0.0.1:8188` (check the configured `COMFYUI_URL` or the MCP `status` target if unsure).
 - If ComfyUI runs on a non-default port or another machine, use that exact base URL.
 
-## Correct procedure
+## Manual HTTP procedure (fallback only)
+
+Use this only when one of the fallback conditions above holds and the primary MCP `restart` call did not perform the restart.
 
 ComfyUI-Manager's reboot endpoint makes ComfyUI restart itself in place:
 - With `__COMFY_CLI_SESSION__` (comfy-cli managed): writes a `.reboot` marker file and calls `exit(0)` so comfy-cli respawns it.
@@ -98,12 +109,18 @@ If it does not recover within the budget, report the measured `boot_id`, HTTP st
 
 ### Step 5 - Refresh MCP caches and verify before testing (via ComfyUI MCP)
 
-1. Call MCP `create_workflow` with `action: "node_info"` and `refresh: true`. A restart performed outside MCP does not automatically clear comfyui-mcp's cached `/object_info` snapshot, so `refresh: true` is required.
-2. Call MCP `get_system_stats` with `action: "logs"` and `max_lines: 150`. Confirm the target custom node pack appears under `Import times for custom nodes` with no import traceback. Note: on some ComfyUI / comfyui-mcp combinations, passing `keyword` to `logs` returns 0 matches even for strings that exist in the returned tail; if `keyword` filtering comes back empty unexpectedly, call `logs` WITHOUT `keyword` and a bounded `max_lines` (e.g. 150-250) and read the returned lines directly instead of concluding the logs are absent.
+1. Call MCP `create_workflow` with `action: "node_info"` and `refresh: true`. After this manual fallback (performed outside MCP) the MCP `/object_info` cache is still the pre-reboot snapshot, so `refresh: true` is required. (When the restart went through MCP `restart_comfyui` via `restartViaManagerReboot`, the cache was already reset internally.)
+2. Call MCP `get_system_stats` with `action: "logs"` and `max_lines: 150`. Confirm the target custom node pack appears under `Import times for custom nodes` with no import traceback. `keyword` filtering works (verified 2026-12-31: `keyword: "INFO"` returned the matching 5 lines); an empty `keyword` result means no line currently in the fetched buffer/file contains that substring. Because `source: "buffer"` reads only the in-memory ring buffer (capacity ~300 records), if an expected line is not found, retry with `source: "file"` or inspect a bounded `max_lines` tail before concluding it never logged.
 3. Run functional verification through ComfyUI MCP (`enqueue_workflow`, then `get_history` and `get_image` for direct visual inspection of outputs). Do not replace production verification with self-written Python scripts or direct interpreter probes.
 
 ## Checklist
 
+Primary (MCP build with the Windows Manager fallback loaded):
+1. Queue idle via MCP (`queue` `action: "list"`).
+2. MCP `restart_comfyui` (`action: "restart"`) once; confirm `stopped: true` (and `ready: true`).
+3. MCP-only functional verification (`enqueue_workflow`, `get_history`, `get_image`).
+
+Fallback (older MCP build still refusing, or `restart` returned `stopped: false` with no Manager dispatch):
 1. Queue idle via MCP (`queue` `action: "list"`).
 2. Save `OLD_BOOT` from `GET <BASE>/api/manager/boot_id`.
 3. `POST` reboot with `Content-Type: application/json` and `{}` (`/api/v2/manager/reboot`, fallback `/api/manager/reboot`, then unprefixed). Expect possible curl `exit 56` / `HTTP 000`.
@@ -113,5 +130,6 @@ If it does not recover within the budget, report the measured `boot_id`, HTTP st
 
 ## Sources
 
-- **Official:** https://github.com/Comfy-Org/ComfyUI-Manager (`glob/manager_server.py` `/manager/reboot` route, `_reject_non_json_content_type`, `is_allowed_security_level('middle')`, Legacy `os.execv` vs `__COMFY_CLI_SESSION__` marker; `manager_util.py` `build_restart_command`) and comfyui-mcp (`src/services/process-control.ts` `restartComfyUI` Windows refusal and `restartViaManagerReboot` call sites, commit `d36a05c3` / #2990, Manager 4.x `/v2/manager/reboot` vs legacy `/manager/reboot` route list; `src/config.ts` `comfyuiRestartCommand` from `process.env.COMFYUI_RESTART_COMMAND`; this repo `restart-windows-direct-launch.test.ts`).
-- **Empirical:** Observed on local Windows ComfyUI 0.50.0 instances started manually (`python` / `.bat`, non-Desktop, `security_level = normal`): `restart_comfyui (action: "restart")` returned `stopped: false` with `Refusing to restart: On Windows, restart_comfyui does not launch ComfyUI itself ...`, whereas `POST /api/manager/reboot` with `Content-Type: application/json` and `{}` dropped the HTTP socket (`curl` exit 56 / `http_code=000`) and ComfyUI re-executed in place with a new `/api/manager/boot_id` and HTTP 200 on `/api/system_stats` without any manual respawn and without `/api` deprecation warnings. Also observed that `get_system_stats (action: "logs", keyword=...)` returned 0 matches on this setup while `logs` with `max_lines` alone returned the matching lines.
+- **Official:** https://github.com/Comfy-Org/ComfyUI-Manager (`glob/manager_server.py` `/manager/reboot` route, `_reject_non_json_content_type`, `is_allowed_security_level('middle')`, Legacy `os.execv` vs `__COMFY_CLI_SESSION__` marker; `manager_util.py` `build_restart_command`) and comfyui-mcp (`src/services/process-control.ts` `restartComfyUI` Windows branch with the Manager-reboot fallback and `restartViaManagerReboot`, `rebootViaManager` route list (`/v2/manager/reboot` then `/manager/reboot`) and `isConnectionDrop`, `src/config.ts` `comfyuiRestartCommand` from `process.env.COMFYUI_RESTART_COMMAND`; this repo `restart-windows-direct-launch.test.ts` and ComfyUI `server.py` duplicating routes under `/api`).
+- **Empirical (historical, pre-fallback build):** Observed on local Windows ComfyUI 0.50.0 instances started manually (`python` / `.bat`, non-Desktop, `security_level = normal`) before the `IS_WIN` Manager fallback was added: `restart_comfyui (action: "restart")` returned `stopped: false` with `Refusing to restart: On Windows, restart_comfyui does not launch ComfyUI itself ...`, whereas `POST /api/manager/reboot` with `Content-Type: application/json` and `{}` dropped the HTTP socket (`curl` exit 56 / `http_code=000`) and ComfyUI re-executed in place with a new `/api/manager/boot_id` and HTTP 200 on `/api/system_stats` without any manual respawn and without `/api` deprecation warnings.
+- **Empirical (2026-12-31 re-measurement):** An earlier note reported that `get_system_stats (action: "logs", keyword=...)` returned 0 matches. Re-testing on the same live server with `keyword: "INFO"` and `max_lines: 5` returned 5 matching lines; inspection of `client.ts` (`loadBufferLogSource` JSON-string decoding, `selectAndScrubLogLines` case-insensitive `includes`) confirmed the filter itself works. The keyword-avoidance rule is therefore retired.

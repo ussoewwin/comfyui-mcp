@@ -885,7 +885,19 @@ describe("restart_comfyui — anchors the observed embedded-python root (#2252)"
       argvFidelity: "exact",
     }));
     mockSpawn.mockImplementation(() => new FakeChild());
-    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true }) as Response));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: unknown) => {
+        const pathname = new URL(String(input)).pathname;
+        if (pathname.includes("/manager/reboot")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        return new Response(JSON.stringify({ system: { argv: ["main.py", "--port", "8188"] } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
 
     // #2947: the corroborated pair still validates — the preflight passes and the
     // restart reaches the Windows refusal, not "script does not exist" — but
