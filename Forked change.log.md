@@ -2,6 +2,15 @@
 
 Changes specific to this fork ([ussoewwin/comfyui-mcp](https://github.com/ussoewwin/comfyui-mcp)). For upstream release history, see [CHANGELOG.md](./CHANGELOG.md).
 
+## [1.0.4] - 2026-12-31
+
+### MCP
+
+#### Changed
+- On Windows, `restart_comfyui` (`action:"restart"`) tries a ComfyUI-Manager HTTP reboot first for a local headless install instead of refusing outright. The Manager re-executes ComfyUI in place, so MCP still spawns no process. Only when no Manager reboot can be dispatched (route absent, HTTP 403 security refusal, target changed, or extra launch flags that an in-place reboot cannot replay) does it refuse before stopping anything, carrying the Manager failure reason. `action:"status"` predicts the new route (`comfyui-manager-windows`, evidence `unverified-manager-endpoint`), and the tool header documents the path.
+- The `manager-restart` skill makes MCP `restart_comfyui` (`action:"restart"`) the primary path; the manual HTTP reboot stays as a fallback for older builds or a `stopped:false` result.
+- See [Release Notes](https://github.com/ussoewwin/comfyui-mcp/releases/tag/v1.0.4).
+
 ## [1.0.3] - 2026-12-30
 
 ### MCP
