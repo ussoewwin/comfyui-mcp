@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   getSystemInfo: vi.fn(),
   getLogs: vi.fn(),
   runHealthCheck: vi.fn(),
+  callRuntimeIdentityProbe: vi.fn(),
+  installRuntimeIdentityProbe: vi.fn(),
 }));
 
 vi.mock("../../services/workflow-executor.js", () => ({
@@ -34,6 +36,10 @@ vi.mock("../../comfyui/client.js", () => ({
 }));
 vi.mock("../../services/health-check.js", () => ({
   runHealthCheck: (...a: unknown[]) => mocks.runHealthCheck(...a),
+}));
+vi.mock("../../services/runtime-identity.js", () => ({
+  callRuntimeIdentityProbe: (...a: unknown[]) => mocks.callRuntimeIdentityProbe(...a),
+  installRuntimeIdentityProbe: (...a: unknown[]) => mocks.installRuntimeIdentityProbe(...a),
 }));
 
 import { registerSystemStatsTools } from "../../tools/system-stats.js";
@@ -104,11 +110,19 @@ describe("get_system_stats registration", () => {
       "include_progress",
       "keyword",
       "max_lines",
+      "mode",
       "model_categories",
+      "name",
       "recent_errors",
       "source",
+      "targets",
     ]);
-    expect(json.properties?.action.enum?.slice().sort()).toEqual(["health", "logs", "stats"]);
+    expect(json.properties?.action.enum?.slice().sort()).toEqual([
+      "health",
+      "identity",
+      "logs",
+      "stats",
+    ]);
     // Only `action` can be required. Nothing else on this tool is required by
     // ANY action, so there is no presence guard to write — inventing one would
     // be a refusal the retired tools never had.
@@ -119,7 +133,7 @@ describe("get_system_stats registration", () => {
     const res = await handler()({ action: "bogus" });
     expect(res.isError).toBe(true);
     expect(text(res)).toMatch(/unknown get_system_stats action/i);
-    expect(text(res)).toContain("Expected one of: stats, logs, health.");
+    expect(text(res)).toContain("Expected one of: stats, logs, health, identity.");
   });
 
   // That message is BUILT from the action array, so it cannot drift from the
@@ -199,6 +213,49 @@ describe("get_system_stats actions call the same services with the same argument
       modelCategories: undefined,
       recentErrors: undefined,
     });
+  });
+});
+
+describe('action:"identity" forwards to the runtime identity probe', () => {
+  it("snapshot is the default mode and forwards op:\"snapshot\"", async () => {
+    mocks.callRuntimeIdentityProbe.mockResolvedValueOnce({ ok: true, op: "snapshot", targets: [] });
+    const res = await call({ action: "identity" });
+    expect(mocks.callRuntimeIdentityProbe).toHaveBeenCalledWith({ op: "snapshot" });
+    expect(JSON.parse(text(res))).toEqual({ ok: true, op: "snapshot", targets: [] });
+  });
+
+  it("baseline/compare forward mode, name and targets", async () => {
+    mocks.callRuntimeIdentityProbe.mockResolvedValueOnce({ ok: true });
+    await call({
+      action: "identity",
+      mode: "baseline",
+      name: "gateA",
+      targets: ["comfy.ops.mixed_precision_ops"],
+    });
+    expect(mocks.callRuntimeIdentityProbe).toHaveBeenCalledWith({
+      op: "baseline",
+      name: "gateA",
+      targets: ["comfy.ops.mixed_precision_ops"],
+    });
+  });
+
+  it('mode:"install" calls the installer, not the probe', async () => {
+    mocks.installRuntimeIdentityProbe.mockResolvedValueOnce({
+      ok: true,
+      installed: true,
+      restart_required: true,
+    });
+    const res = await call({ action: "identity", mode: "install" });
+    expect(mocks.installRuntimeIdentityProbe).toHaveBeenCalledTimes(1);
+    expect(mocks.callRuntimeIdentityProbe).not.toHaveBeenCalled();
+    expect(JSON.parse(text(res)).restart_required).toBe(true);
+  });
+
+  it("rejects an unknown mode at the zod layer", () => {
+    const [{ shape }] = registered();
+    const s = z.object(shape);
+    expect(s.safeParse({ action: "identity", mode: "bogus" }).success).toBe(false);
+    expect(s.safeParse({ action: "identity", mode: "compare" }).success).toBe(true);
   });
 });
 

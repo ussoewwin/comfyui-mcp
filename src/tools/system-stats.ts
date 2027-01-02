@@ -4,6 +4,10 @@ import { getSystemInfo } from "../services/workflow-executor.js";
 import { errorToToolResult } from "../utils/errors.js";
 import { getLogsAction } from "./diagnostics.js";
 import { healthCheckAction } from "./health-check.js";
+import {
+  callRuntimeIdentityProbe,
+  installRuntimeIdentityProbe,
+} from "../services/runtime-identity.js";
 
 /**
  * The server/machine READS collapsed into one action-parameterized
@@ -32,22 +36,45 @@ import { healthCheckAction } from "./health-check.js";
  * action has a required field — and adding one would be inventing a refusal
  * the old tools never had.
  *
- * READ-ONLY, all three. Nothing here mutates the server, the workspace or this
- * package, and nothing here leaves the machine.
+ * READ-ONLY except the fork-added "identity" action: its mode:"install"
+ * copies the bundled comfyui_mcp_probe companion node into the local
+ * ComfyUI custom_nodes directory, and its "baseline" mode stores live object
+ * references in the ComfyUI process memory for strict `is` comparisons.
+ * Nothing here leaves the machine.
  */
+type IdentityMode = "snapshot" | "baseline" | "compare" | "list" | "clear" | "install";
+
+async function identityAction(args: {
+  mode?: IdentityMode;
+  name?: string;
+  targets?: string[];
+}): Promise<{ content: Array<{ type: "text"; text: string }> }> {
+  const mode = args.mode ?? "snapshot";
+  const result =
+    mode === "install"
+      ? await installRuntimeIdentityProbe()
+      : await callRuntimeIdentityProbe({
+          op: mode,
+          ...(args.name !== undefined ? { name: args.name } : {}),
+          ...(args.targets !== undefined ? { targets: args.targets } : {}),
+        });
+  return { content: [{ type: "text" as const, text: JSON.stringify(result, null, 2) }] };
+}
+
 export function registerSystemStatsTools(server: McpServer): void {
-  const ACTIONS = ["stats", "logs", "health"] as const;
+  const ACTIONS = ["stats", "logs", "health", "identity"] as const;
   server.tool(
     "get_system_stats",
-    "Inspect the connected ComfyUI server: what it is running on, what it has logged, and whether it is healthy enough to dispatch work to. All three actions are READ-ONLY — nothing here mutates anything. Driven by the `action` parameter:\n" +
+    "Inspect the connected ComfyUI server: what it is running on, what it has logged, and whether it is healthy enough to dispatch work to. Read-only except the identity action's install mode and its in-memory baseline store. Driven by the `action` parameter:\n" +
       '- action:"stats" — Get system information from the connected ComfyUI server: GPU device(s), total/free VRAM, ComfyUI/Python/PyTorch versions, and OS details. Requires a running ComfyUI server (works against local or remote targets); read-only, takes no parameters. Returns the raw /system_stats JSON. Use to confirm connectivity and check available VRAM before enqueuing large workflows. Errors if the server is unreachable.\n' +
       '- action:"logs" - Get ComfyUI server runtime logs. Useful for debugging execution errors, model loading issues, missing nodes, and Python tracebacks. `max_lines` tails the end (default 100), `keyword` filters case-insensitively. `source` selects where to read from: `"buffer"` (default, ComfyUI in-memory /internal/logs ring buffer of only ~300 records - 0 matches does NOT prove nothing was logged) or `"file"` (the on-disk comfyui.log on a local ComfyUI, which retains earlier lines that were pushed out of the ring buffer).\n' +
-      '- action:"health" — Pre-flight diagnostic for the connected ComfyUI: one call that aggregates the signals an agent should check before dispatching a batch. Reports ComfyUI version/Python/PyTorch, the MCP process Node version and TLS trust settings (proxy names only), GPU name + VRAM free/total, system RAM free, queue depth (running + pending), per-category /models populations (catches empty dropdowns from a misconfigured extra_model_paths.yaml), and recent errors from /internal/logs. Read-only — no mutation. Use this when a job fails for an unexpected reason, before a long batch run, or to confirm a remote ComfyUI is healthy. Originally contributed by github.com/joaolvivas.',
+      '- action:"health" — Pre-flight diagnostic for the connected ComfyUI: one call that aggregates the signals an agent should check before dispatching a batch. Reports ComfyUI version/Python/PyTorch, the MCP process Node version and TLS trust settings (proxy names only), GPU name + VRAM free/total, system RAM free, queue depth (running + pending), per-category /models populations (catches empty dropdowns from a misconfigured extra_model_paths.yaml), and recent errors from /internal/logs. Read-only — no mutation. Use this when a job fails for an unexpected reason, before a long batch run, or to confirm a remote ComfyUI is healthy. Originally contributed by github.com/joaolvivas.\n' +
+      '- action:"identity" — Read in-process Python object identities (strict `is`) inside the running ComfyUI process for isolation gates such as Gate A, via the bundled comfyui_mcp_probe companion node. `mode` picks the operation: "snapshot" (default) returns each target\'s id/module/qualname/code position; "baseline" stores the current live object references under `name` (default "default") in the ComfyUI process; "compare" re-resolves the stored targets and reports whether each is the SAME object as at baseline time (all_unchanged + changed[]); "list" lists baselines; "clear" removes one; "install" copies the companion node into the local ComfyUI custom_nodes directory (restart ComfyUI first; remote ComfyUI cannot auto-install). `targets` overrides the built-in Gate A preset with dotted attribute paths. Read-only except mode:"install" and the in-memory baseline store.',
     {
       action: z
         .enum(ACTIONS)
         .describe(
-          'Which read to perform. "stats" takes no other parameters; "logs" takes `max_lines`/`keyword` and optionally `source`/`include_progress`; "health" takes `model_categories`/`recent_errors`. None of them is required.',
+          'Which read to perform. "stats" takes no other parameters; "logs" takes `max_lines`/`keyword` and optionally `source`/`include_progress`; "health" takes `model_categories`/`recent_errors`; "identity" takes optional `mode`/`name`/`targets`. None of them is required.',
         ),
       source: z
         .enum(["buffer", "file"])
@@ -91,6 +118,22 @@ export function registerSystemStatsTools(server: McpServer): void {
         .describe(
           'action:"health" — how many recent error/traceback lines to include from /internal/logs (default 20, max 200).',
         ),
+      mode: z
+        .enum(["snapshot", "baseline", "compare", "list", "clear", "install"])
+        .optional()
+        .describe(
+          'action:"identity" — which probe operation: "snapshot" (default) reads current identities; "baseline" stores named live object references in the ComfyUI process; "compare" checks strict `is` identity against that baseline; "list" lists baselines; "clear" deletes one; "install" copies the bundled companion into the local custom_nodes (restart ComfyUI afterwards).',
+        ),
+      name: z
+        .string()
+        .optional()
+        .describe('action:"identity" — baseline name for "baseline"/"compare"/"clear" (default "default").'),
+      targets: z
+        .array(z.string())
+        .optional()
+        .describe(
+          'action:"identity" — custom dotted attribute paths to inspect (e.g. "comfy.ops.mixed_precision_ops") instead of the built-in Gate A preset; used by "snapshot" and "baseline".',
+        ),
     },
     async (args) => {
       try {
@@ -112,6 +155,12 @@ export function registerSystemStatsTools(server: McpServer): void {
             return await healthCheckAction({
               model_categories: args.model_categories,
               recent_errors: args.recent_errors,
+            });
+          case "identity":
+            return await identityAction({
+              mode: args.mode,
+              name: args.name,
+              targets: args.targets,
             });
           default: {
             // Unreachable given the zod enum, but a clear runtime guard beats a

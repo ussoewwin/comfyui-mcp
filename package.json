@@ -14,6 +14,7 @@
     "locales",
     "plugin",
     "packs",
+    "companion",
     "scripts",
     "!scripts/runpod-*",
     "!scripts/lib/runpod-*",
