@@ -49,15 +49,15 @@ describe("a log keeps its paths and module names (#1223)", () => {
     ["windows path", "C:/Users/artokun/comfy/custom_nodes/ComfyUI-AnimateDiff-Evolved/nodes.py"],
     [
       "windows backslash custom-node traceback",
-      '  File "D:\\USERFILES\\ComfyUI\\ComfyUI\\custom_nodes\\ComfyUI-SeedVR2-VideoUpscaler-with-TensorRT\\src\\distorch2\\distorch_2.py", line 41, in patched_load_models_gpu',
+      '  File "D:\\ComfyUI\\custom_nodes\\ComfyUI-SeedVR2-VideoUpscaler-with-TensorRT\\src\\distorch2\\distorch_2.py", line 41, in patched_load_models_gpu',
     ],
     [
       "windows backslash custom-node IMPORT FAILED path",
-      "[INFO]    0.0 seconds (IMPORT FAILED): D:\\USERFILES\\ComfyUI\\ComfyUI\\custom_nodes\\ComfyUI-HSWQ-Loader-and-Tools",
+      "[INFO]    0.0 seconds (IMPORT FAILED): D:\\ComfyUI\\custom_nodes\\ComfyUI-VideoHelperSuite",
     ],
     [
       "JSON-escaped windows backslash path",
-      '"D:\\\\USERFILES\\\\ComfyUI\\\\ComfyUI\\\\custom_nodes\\\\ComfyUI-SeedVR2-VideoUpscaler-with-TensorRT\\\\src\\\\distorch2\\\\distorch_2.py"',
+      '"D:\\\\ComfyUI\\\\custom_nodes\\\\ComfyUI-SeedVR2-VideoUpscaler-with-TensorRT\\\\src\\\\distorch2\\\\distorch_2.py"',
     ],
     ["model filename", "loading model sd_xl_base_1.0.safetensors from checkpoints"],
     // DIGIT-LED names. Found by mutation: a letters-then-digits rule reads `4x`
@@ -113,7 +113,7 @@ describe("credential shapes are still redacted (#1223)", () => {
 
   it("still redacts an unknown token embedded in a Windows backslash path", () => {
     const token = "QNhK3xVmZp0RtLwYc7BdEf9Gs2Ju";
-    const out = one(`File "D:\\USERFILES\\ComfyUI\\custom_nodes\\${token}\\x.py"`);
+    const out = one(`File "D:\\custom_nodes\\${token}\\x.py"`);
     expect(out).not.toContain(token);
     expect(out).toContain("custom_nodes");
     expect(out).toContain("redacted");
