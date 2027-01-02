@@ -266,12 +266,24 @@ describe('action:"identity" forwards to the runtime identity probe', () => {
     expect(JSON.parse(text(res)).should_inject_int8_conv).toBe(false);
   });
 
+  it('log_capture_start / log_capture_stop forward their op to the probe route', async () => {
+    mocks.callRuntimeIdentityProbe.mockResolvedValueOnce({ ok: true, op: "log_capture_start" });
+    await call({ action: "identity", mode: "log_capture_start" });
+    expect(mocks.callRuntimeIdentityProbe).toHaveBeenCalledWith({ op: "log_capture_start" });
+    mocks.callRuntimeIdentityProbe.mockResolvedValueOnce({ ok: true, op: "log_capture_stop", counts: {} });
+    const res = await call({ action: "identity", mode: "log_capture_stop" });
+    expect(mocks.callRuntimeIdentityProbe).toHaveBeenCalledWith({ op: "log_capture_stop" });
+    expect(JSON.parse(text(res)).op).toBe("log_capture_stop");
+  });
+
   it("rejects an unknown mode at the zod layer", () => {
     const [{ shape }] = registered();
     const s = z.object(shape);
     expect(s.safeParse({ action: "identity", mode: "bogus" }).success).toBe(false);
     expect(s.safeParse({ action: "identity", mode: "compare" }).success).toBe(true);
     expect(s.safeParse({ action: "identity", mode: "worker_state" }).success).toBe(true);
+    expect(s.safeParse({ action: "identity", mode: "log_capture_start" }).success).toBe(true);
+    expect(s.safeParse({ action: "identity", mode: "log_capture_stop" }).success).toBe(true);
   });
 });
 

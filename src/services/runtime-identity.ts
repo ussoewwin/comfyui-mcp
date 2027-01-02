@@ -21,7 +21,7 @@ import { ComfyUIError } from "../utils/errors.js";
 export const RUNTIME_IDENTITY_ROUTE = "/comfyui_mcp_probe/identity";
 export const RUNTIME_IDENTITY_MODULE = "comfyui_mcp_probe";
 export const RUNTIME_STATE_NODE = "MCPProbeRuntimeState";
-export const BUNDLED_PROBE_VERSION = 2;
+export const BUNDLED_PROBE_VERSION = 3;
 
 function probeUrl(): string {
   return `${getComfyUIBaseUrl()}${RUNTIME_IDENTITY_ROUTE}`;

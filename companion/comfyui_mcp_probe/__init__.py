@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 
-PROBE_VERSION = 2
+PROBE_VERSION = 3
 ROUTE_PATH = "/comfyui_mcp_probe/identity"
 MAX_BASELINES = 64
 DEFAULT_BASELINE = "default"
@@ -329,12 +329,118 @@ def _op_clear(body):
     }
 
 
+# ---------------------------------------------------------------------------
+# Log capture (Gate B: DEBUG-level "clip unexpected" keys)
+# ---------------------------------------------------------------------------
+
+class _ProbeLogHandler(logging.Handler):
+    """Collect root-logger records emitted while a capture window is open."""
+
+    def __init__(self, lines):
+        super().__init__()  # NOTSET: receive every record that reaches the root logger
+        self._lines = lines
+
+    def emit(self, record):
+        if len(self._lines) >= 50000:
+            return
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        if len(message) > 4000:
+            message = message[:4000] + "...[truncated]"
+        try:
+            self._lines.append({
+                "level": record.levelname,
+                "name": record.name,
+                "message": message,
+            })
+        except Exception:
+            pass
+
+
+_LOG_CAPTURE = {"handler": None, "prev_level": None, "lines": []}
+_LOG_CAPTURE_CATEGORIES = ("clip unexpected", "unet unexpected", "unet missing", "clip missing")
+
+
+def _op_log_capture_start(_body):
+    if _LOG_CAPTURE["handler"] is not None:
+        return {
+            "ok": True,
+            "op": "log_capture_start",
+            "already_active": True,
+            "captured_so_far": len(_LOG_CAPTURE["lines"]),
+            "probe_version": PROBE_VERSION,
+            "pid": os.getpid(),
+        }
+    root = logging.getLogger()
+    handler = _ProbeLogHandler(_LOG_CAPTURE["lines"])
+    _LOG_CAPTURE["handler"] = handler
+    _LOG_CAPTURE["prev_level"] = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    return {
+        "ok": True,
+        "op": "log_capture_start",
+        "already_active": False,
+        "prev_root_level": _LOG_CAPTURE["prev_level"],
+        "root_level": root.level,
+        "probe_version": PROBE_VERSION,
+        "pid": os.getpid(),
+    }
+
+
+def _op_log_capture_stop(_body):
+    handler = _LOG_CAPTURE["handler"]
+    if handler is None:
+        return {
+            "ok": True,
+            "op": "log_capture_stop",
+            "active": False,
+            "captured_total": 0,
+            "counts": {},
+            "probe_version": PROBE_VERSION,
+            "pid": os.getpid(),
+        }
+    root = logging.getLogger()
+    try:
+        root.removeHandler(handler)
+    finally:
+        prev = _LOG_CAPTURE["prev_level"]
+        if prev is not None:
+            root.setLevel(prev)
+        _LOG_CAPTURE["handler"] = None
+        _LOG_CAPTURE["prev_level"] = None
+    lines = _LOG_CAPTURE["lines"]
+    _LOG_CAPTURE["lines"] = []
+    categorized = {
+        cat: [x for x in lines if cat in x["message"]]
+        for cat in _LOG_CAPTURE_CATEGORIES
+    }
+    return {
+        "ok": True,
+        "op": "log_capture_stop",
+        "active": False,
+        "restored_root_level": root.level,
+        "captured_total": len(lines),
+        "counts": {cat.replace(" ", "_"): len(hits) for cat, hits in categorized.items()},
+        "clip_unexpected": categorized["clip unexpected"][:50],
+        "unet_unexpected": categorized["unet unexpected"][:50],
+        "unet_missing": categorized["unet missing"][:50],
+        "clip_missing": categorized["clip missing"][:50],
+        "probe_version": PROBE_VERSION,
+        "pid": os.getpid(),
+    }
+
+
 _OPS = {
     "snapshot": _op_snapshot,
     "baseline": _op_baseline,
     "compare": _op_compare,
     "list": _op_list,
     "clear": _op_clear,
+    "log_capture_start": _op_log_capture_start,
+    "log_capture_stop": _op_log_capture_stop,
 }
 
 
@@ -448,6 +554,184 @@ class MCPProbeRuntimeState:
 
 
 # ---------------------------------------------------------------------------
+# Model / conditioning inspection node (Gate B per-module checks)
+# ---------------------------------------------------------------------------
+
+def _summarize_weight_modules(root_module):
+    """Walk a model's modules and summarize quantized Linear/Conv2d weights."""
+    try:
+        from comfy.quant_ops import QuantizedTensor
+    except Exception:
+        from comfy_kitchen.tensor import QuantizedTensor
+
+    summary = {
+        "linear": {"total": 0, "quantized": 0, "convrot_true": 0, "convrot_false": 0, "convrot_missing": 0, "layouts": {}},
+        "conv2d": {"total": 0, "quantized": 0, "convrot_true": 0, "convrot_false": 0, "convrot_missing": 0, "layouts": {}},
+    }
+    quantized_conv2d = []
+    quantized_linear = []
+    for name, module in root_module.named_modules():
+        try:
+            weight = getattr(module, "weight", None)
+        except Exception:
+            weight = None
+        if weight is None:
+            continue
+        module_class = type(module).__name__
+        weight_class = type(weight).__name__
+        try:
+            ndim = int(weight.dim())
+        except Exception:
+            ndim = None
+        lowered = module_class.lower()
+        if "conv2d" in lowered or (ndim == 4 and hasattr(module, "in_channels")):
+            kind = "conv2d"
+        elif "linear" in lowered or hasattr(module, "in_features") or ndim == 2:
+            kind = "linear"
+        else:
+            continue
+        bucket = summary[kind]
+        bucket["total"] += 1
+        if not isinstance(weight, QuantizedTensor):
+            continue
+        bucket["quantized"] += 1
+        layout = getattr(weight, "_layout_cls", None)
+        params = getattr(weight, "_params", None)
+        try:
+            convrot = getattr(params, "convrot", None) if params is not None else None
+        except Exception:
+            convrot = None
+        if convrot is True:
+            bucket["convrot_true"] += 1
+        elif convrot is False:
+            bucket["convrot_false"] += 1
+        else:
+            bucket["convrot_missing"] += 1
+        layout_key = str(layout)
+        bucket["layouts"][layout_key] = bucket["layouts"].get(layout_key, 0) + 1
+        entry = {
+            "name": name,
+            "module_class": module_class,
+            "weight_class": weight_class,
+            "layout": layout_key,
+            "convrot": convrot,
+        }
+        if kind == "conv2d":
+            quantized_conv2d.append(entry)
+        else:
+            quantized_linear.append(entry)
+
+    sample = []
+    n = len(quantized_linear)
+    if n > 0:
+        limit = min(8, n)
+        for i in range(limit):
+            sample.append(quantized_linear[(i * n) // limit])
+    return {
+        "module_tree_root_class": type(root_module).__name__,
+        "summary": summary,
+        "quantized_conv2d_modules": quantized_conv2d,
+        "quantized_linear_sample": sample,
+        "quantized_linear_total": n,
+    }
+
+
+def _summarize_conditioning(conditioning):
+    import torch
+
+    entries = []
+    for idx, item in enumerate(conditioning):
+        tensor = None
+        if isinstance(item, (list, tuple)) and len(item) > 0:
+            tensor = item[0]
+        elif torch.is_tensor(item):
+            tensor = item
+        if tensor is None or not torch.is_tensor(tensor):
+            entries.append({"index": idx, "tensor": False})
+            continue
+        try:
+            values = tensor.detach().to(torch.float32)
+            numel = int(values.numel())
+            finite = bool(torch.isfinite(values).all().item()) if numel > 0 else False
+            entry = {
+                "index": idx,
+                "tensor": True,
+                "shape": list(values.shape),
+                "dtype": str(tensor.dtype),
+                "numel": numel,
+                "non_empty": numel > 0,
+                "is_finite": finite,
+            }
+            if numel > 0:
+                entry["min"] = float(values.min().item())
+                entry["max"] = float(values.max().item())
+                entry["abs_mean"] = float(values.abs().mean().item())
+            entries.append(entry)
+        except Exception as exc:
+            entries.append({"index": idx, "tensor": True, "error": "%s: %s" % (type(exc).__name__, exc)})
+    return entries
+
+
+def _collect_model_report(model_obj, conditioning=None):
+    report = {
+        "pid": os.getpid(),
+        "thread_ident": threading.get_ident(),
+        "thread_name": threading.current_thread().name,
+        "probe_version": PROBE_VERSION,
+        "model_object_class": type(model_obj).__name__,
+    }
+    base = getattr(model_obj, "model", model_obj)
+    diffusion = getattr(base, "diffusion_model", None)
+    if diffusion is None and hasattr(base, "named_modules"):
+        diffusion = base
+    if diffusion is None:
+        report["error"] = "could not resolve diffusion_model from MODEL input"
+    else:
+        try:
+            report["diffusion_model_class"] = type(diffusion).__name__
+            report["modules"] = _summarize_weight_modules(diffusion)
+        except Exception as exc:
+            report["error"] = "%s: %s" % (type(exc).__name__, exc)
+    if conditioning is not None:
+        try:
+            report["conditioning"] = _summarize_conditioning(conditioning)
+        except Exception as exc:
+            report["conditioning"] = [{"error": "%s: %s" % (type(exc).__name__, exc)}]
+    return report
+
+
+class MCPProbeModelInspect:
+    """Report loaded UNet module weight classes and ConvRot flags (Gate B)."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"model": ("MODEL",)},
+            "optional": {
+                "conditioning": ("CONDITIONING",),
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("report_json",)
+    FUNCTION = "inspect"
+    OUTPUT_NODE = True
+    CATEGORY = "MCP Probe"
+    DESCRIPTION = (
+        "Inspects the loaded model module tree for QuantizedTensor weights and "
+        "their _params.convrot flags; returns counts, all quantized Conv2d "
+        "entries and a deterministic sample of quantized Linear entries as "
+        "JSON text. Optionally reports CONDITIONING tensor stats (shape, "
+        "dtype, finite, non-empty)."
+    )
+
+    def inspect(self, model, conditioning=None):
+        report = _collect_model_report(model, conditioning)
+        text = json.dumps(report, ensure_ascii=False)
+        return {"ui": {"text": (text,)}, "result": (text,)}
+
+
+# ---------------------------------------------------------------------------
 # Route registration
 # ---------------------------------------------------------------------------
 
@@ -490,7 +774,13 @@ def _register_routes():
     return True
 
 
-NODE_CLASS_MAPPINGS = {"MCPProbeRuntimeState": MCPProbeRuntimeState}
-NODE_DISPLAY_NAME_MAPPINGS = {"MCPProbeRuntimeState": "MCP Probe Runtime State"}
+NODE_CLASS_MAPPINGS = {
+    "MCPProbeRuntimeState": MCPProbeRuntimeState,
+    "MCPProbeModelInspect": MCPProbeModelInspect,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "MCPProbeRuntimeState": "MCP Probe Runtime State",
+    "MCPProbeModelInspect": "MCP Probe Model Inspect",
+}
 
 _register_routes()

@@ -50,7 +50,9 @@ type IdentityMode =
   | "list"
   | "clear"
   | "install"
-  | "worker_state";
+  | "worker_state"
+  | "log_capture_start"
+  | "log_capture_stop";
 
 async function identityAction(args: {
   mode?: IdentityMode;
@@ -79,7 +81,7 @@ export function registerSystemStatsTools(server: McpServer): void {
       '- action:"stats" — Get system information from the connected ComfyUI server: GPU device(s), total/free VRAM, ComfyUI/Python/PyTorch versions, and OS details. Requires a running ComfyUI server (works against local or remote targets); read-only, takes no parameters. Returns the raw /system_stats JSON. Use to confirm connectivity and check available VRAM before enqueuing large workflows. Errors if the server is unreachable.\n' +
       '- action:"logs" - Get ComfyUI server runtime logs. Useful for debugging execution errors, model loading issues, missing nodes, and Python tracebacks. `max_lines` tails the end (default 100), `keyword` filters case-insensitively. `source` selects where to read from: `"buffer"` (default, ComfyUI in-memory /internal/logs ring buffer of only ~300 records - 0 matches does NOT prove nothing was logged) or `"file"` (the on-disk comfyui.log on a local ComfyUI, which retains earlier lines that were pushed out of the ring buffer).\n' +
       '- action:"health" — Pre-flight diagnostic for the connected ComfyUI: one call that aggregates the signals an agent should check before dispatching a batch. Reports ComfyUI version/Python/PyTorch, the MCP process Node version and TLS trust settings (proxy names only), GPU name + VRAM free/total, system RAM free, queue depth (running + pending), per-category /models populations (catches empty dropdowns from a misconfigured extra_model_paths.yaml), and recent errors from /internal/logs. Read-only — no mutation. Use this when a job fails for an unexpected reason, before a long batch run, or to confirm a remote ComfyUI is healthy. Originally contributed by github.com/joaolvivas.\n' +
-      '- action:"identity" — Read in-process Python object identities (strict `is`) inside the running ComfyUI process for isolation gates such as Gate A, via the bundled comfyui_mcp_probe companion node. `mode` picks the operation: "snapshot" (default) returns each target\'s id/module/qualname/code position; "baseline" stores the current live object references under `name` (default "default") in the ComfyUI process; "compare" re-resolves the stored targets and reports whether each is the SAME object as at baseline time (all_unchanged + changed[]); "list" lists baselines; "clear" removes one; "install" copies the companion node into the local ComfyUI custom_nodes directory (restart ComfyUI first; remote ComfyUI cannot auto-install); "worker_state" runs a one-node workflow (MCPProbeRuntimeState) on the ComfyUI prompt worker thread and returns the HSWQ ConvRot scope flags read on that thread (`_int8_quant_conv_tls.active`, `_should_inject_int8_conv({})`). `targets` overrides the built-in Gate A preset with dotted attribute paths. Read-only except mode:"install" and the in-memory baseline store.',
+      '- action:"identity" — Read in-process Python object identities (strict `is`) inside the running ComfyUI process for isolation gates such as Gate A, via the bundled comfyui_mcp_probe companion node. `mode` picks the operation: "snapshot" (default) returns each target\'s id/module/qualname/code position; "baseline" stores the current live object references under `name` (default "default") in the ComfyUI process; "compare" re-resolves the stored targets and reports whether each is the SAME object as at baseline time (all_unchanged + changed[]); "list" lists baselines; "clear" removes one; "install" copies the companion node into the local ComfyUI custom_nodes directory (restart ComfyUI first; remote ComfyUI cannot auto-install); "worker_state" runs a one-node workflow (MCPProbeRuntimeState) on the ComfyUI prompt worker thread and returns the HSWQ ConvRot scope flags read on that thread (`_int8_quant_conv_tls.active`, `_should_inject_int8_conv({})`); "log_capture_start" / "log_capture_stop" open and close a temporary root-logger DEBUG capture window and return captured "clip unexpected" / "unet unexpected" / "unet missing" / "clip missing" lines (start -> run the load workflow -> stop). `targets` overrides the built-in Gate A preset with dotted attribute paths. Read-only except mode:"install" and the in-memory baseline store.',
     {
       action: z
         .enum(ACTIONS)
@@ -129,10 +131,20 @@ export function registerSystemStatsTools(server: McpServer): void {
           'action:"health" — how many recent error/traceback lines to include from /internal/logs (default 20, max 200).',
         ),
       mode: z
-        .enum(["snapshot", "baseline", "compare", "list", "clear", "install", "worker_state"])
+        .enum([
+          "snapshot",
+          "baseline",
+          "compare",
+          "list",
+          "clear",
+          "install",
+          "worker_state",
+          "log_capture_start",
+          "log_capture_stop",
+        ])
         .optional()
         .describe(
-          'action:"identity" — which probe operation: "snapshot" (default) reads current identities; "baseline" stores named live object references in the ComfyUI process; "compare" checks strict `is` identity against that baseline; "list" lists baselines; "clear" deletes one; "install" copies the bundled companion into the local custom_nodes (restart ComfyUI afterwards); "worker_state" enqueues a one-node MCPProbeRuntimeState workflow and returns the HSWQ ConvRot scope flags read on the prompt worker thread.',
+          'action:"identity" — which probe operation: "snapshot" (default) reads current identities; "baseline" stores named live object references in the ComfyUI process; "compare" checks strict `is` identity against that baseline; "list" lists baselines; "clear" deletes one; "install" copies the bundled companion into the local custom_nodes (restart ComfyUI afterwards); "worker_state" enqueues a one-node MCPProbeRuntimeState workflow and returns the HSWQ ConvRot scope flags read on the prompt worker thread; "log_capture_start"/"log_capture_stop" capture DEBUG log lines (clip/unet unexpected/missing) around a workflow.',
         ),
       name: z
         .string()

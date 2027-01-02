@@ -251,15 +251,15 @@ describe("installRuntimeIdentityProbe", () => {
     hoisted.respond = async () => new Response("Not Found", { status: 404 });
     await installRuntimeIdentityProbe();
 
-    hoisted.respond = async () => jsonResponse({ ok: true, op: "list", probe_version: 2, baselines: [] });
+    hoisted.respond = async () => jsonResponse({ ok: true, op: "list", probe_version: 3, baselines: [] });
     const again = await installRuntimeIdentityProbe();
 
     expect(again).toMatchObject({
       installed: false,
       up_to_date: true,
-      bundled_probe_version: 2,
+      bundled_probe_version: 3,
       probe_loaded: true,
-      loaded_probe_version: 2,
+      loaded_probe_version: 3,
       restart_required: false,
     });
   });
@@ -275,7 +275,7 @@ describe("installRuntimeIdentityProbe", () => {
       installed: true,
       probe_loaded: true,
       loaded_probe_version: 1,
-      bundled_probe_version: 2,
+      bundled_probe_version: 3,
       restart_required: true,
     });
   });
