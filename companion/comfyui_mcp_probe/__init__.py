@@ -7,8 +7,9 @@ Registers one JSON endpoint on the running ComfyUI PromptServer:
 The endpoint reads Python object identities (id() plus module / qualname /
 code position) inside the ComfyUI process for the Gate A target list and can
 store a named baseline of live object references so a later request proves
-strict ``is`` identity across a model load. The companion defines no node
-classes; ComfyUI loads it only for this route.
+strict ``is`` identity across a model load. It also registers one ComfyUI
+node class (MCPProbeRuntimeState) that runs inside the prompt worker thread
+and reports the HSWQ ConvRot scope flags read on that exact thread.
 
 State (named baselines) lives in this Python process only and is capped at
 MAX_BASELINES entries. Loopback callers only.
@@ -18,11 +19,14 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import json
 import logging
 import os
+import sys
+import threading
 import time
 
-PROBE_VERSION = 1
+PROBE_VERSION = 2
 ROUTE_PATH = "/comfyui_mcp_probe/identity"
 MAX_BASELINES = 64
 DEFAULT_BASELINE = "default"
@@ -356,7 +360,95 @@ def handle_identity_request(body):
 
 
 # ---------------------------------------------------------------------------
-# Route registration (route-only companion: no node classes)
+# Worker-thread runtime state node (Gate A "scope flags active" check)
+# ---------------------------------------------------------------------------
+
+def _find_loader_quant_module():
+    """Return (name, module) for the HSWQ loader module holding _int8_quant_conv_tls."""
+    candidates = []
+    for name, mod in list(sys.modules.items()):
+        if mod is None:
+            continue
+        try:
+            if hasattr(mod, "_int8_quant_conv_tls"):
+                candidates.append((name, mod))
+        except Exception:
+            continue
+    for name, mod in candidates:
+        if name.endswith("patches.comfy_quant_int8"):
+            return name, mod
+    if candidates:
+        return candidates[0]
+    return None, None
+
+
+def _collect_worker_state():
+    """Read the HSWQ ConvRot scope flags on the calling (prompt worker) thread."""
+    mod_name, mod = _find_loader_quant_module()
+    state = {
+        "pid": os.getpid(),
+        "thread_ident": threading.get_ident(),
+        "thread_name": threading.current_thread().name,
+        "probe_version": PROBE_VERSION,
+        "loader_module": mod_name,
+    }
+    if mod is None:
+        state.update({
+            "tls_found": False,
+            "scope_active_attr_present": False,
+            "scope_active": None,
+            "should_inject_int8_conv": None,
+            "error": "module with _int8_quant_conv_tls not found in sys.modules",
+        })
+        return state
+    tls = getattr(mod, "_int8_quant_conv_tls", None)
+    state["tls_found"] = tls is not None
+    if tls is not None:
+        marker = object()
+        value = getattr(tls, "active", marker)
+        attr_present = value is not marker
+        state["scope_active_attr_present"] = attr_present
+        state["scope_active"] = bool(value) if attr_present else None
+    else:
+        state["scope_active_attr_present"] = False
+        state["scope_active"] = None
+    fn = getattr(mod, "_should_inject_int8_conv", None)
+    if callable(fn):
+        try:
+            state["should_inject_int8_conv"] = bool(fn({}))
+        except Exception as exc:
+            state["should_inject_int8_conv"] = None
+            state["should_inject_int8_conv_error"] = "%s: %s" % (type(exc).__name__, exc)
+    else:
+        state["should_inject_int8_conv"] = None
+    return state
+
+
+class MCPProbeRuntimeState:
+    """Report HSWQ ConvRot scope-flag state read inside the prompt worker thread."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("state_json",)
+    FUNCTION = "collect"
+    OUTPUT_NODE = True
+    CATEGORY = "MCP Probe"
+    DESCRIPTION = (
+        "Reads the HSWQ ConvRot scope flags (_int8_quant_conv_tls.active and "
+        "_should_inject_int8_conv({})) on the thread that executes this prompt "
+        "and returns them as JSON text."
+    )
+
+    def collect(self):
+        text = json.dumps(_collect_worker_state(), ensure_ascii=False)
+        return {"ui": {"text": (text,)}, "result": (text,)}
+
+
+# ---------------------------------------------------------------------------
+# Route registration
 # ---------------------------------------------------------------------------
 
 def _register_routes():
@@ -398,7 +490,7 @@ def _register_routes():
     return True
 
 
-NODE_CLASS_MAPPINGS = {}
-NODE_DISPLAY_NAME_MAPPINGS = {}
+NODE_CLASS_MAPPINGS = {"MCPProbeRuntimeState": MCPProbeRuntimeState}
+NODE_DISPLAY_NAME_MAPPINGS = {"MCPProbeRuntimeState": "MCP Probe Runtime State"}
 
 _register_routes()

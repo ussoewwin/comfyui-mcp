@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   runHealthCheck: vi.fn(),
   callRuntimeIdentityProbe: vi.fn(),
   installRuntimeIdentityProbe: vi.fn(),
+  collectRuntimeWorkerState: vi.fn(),
 }));
 
 vi.mock("../../services/workflow-executor.js", () => ({
@@ -40,6 +41,7 @@ vi.mock("../../services/health-check.js", () => ({
 vi.mock("../../services/runtime-identity.js", () => ({
   callRuntimeIdentityProbe: (...a: unknown[]) => mocks.callRuntimeIdentityProbe(...a),
   installRuntimeIdentityProbe: (...a: unknown[]) => mocks.installRuntimeIdentityProbe(...a),
+  collectRuntimeWorkerState: (...a: unknown[]) => mocks.collectRuntimeWorkerState(...a),
 }));
 
 import { registerSystemStatsTools } from "../../tools/system-stats.js";
@@ -251,11 +253,25 @@ describe('action:"identity" forwards to the runtime identity probe', () => {
     expect(JSON.parse(text(res)).restart_required).toBe(true);
   });
 
+  it('mode:"worker_state" calls the worker-state collector, not the probe route', async () => {
+    mocks.collectRuntimeWorkerState.mockResolvedValueOnce({
+      ok: true,
+      op: "worker_state",
+      thread_ident: 999,
+      should_inject_int8_conv: false,
+    });
+    const res = await call({ action: "identity", mode: "worker_state" });
+    expect(mocks.collectRuntimeWorkerState).toHaveBeenCalledTimes(1);
+    expect(mocks.callRuntimeIdentityProbe).not.toHaveBeenCalled();
+    expect(JSON.parse(text(res)).should_inject_int8_conv).toBe(false);
+  });
+
   it("rejects an unknown mode at the zod layer", () => {
     const [{ shape }] = registered();
     const s = z.object(shape);
     expect(s.safeParse({ action: "identity", mode: "bogus" }).success).toBe(false);
     expect(s.safeParse({ action: "identity", mode: "compare" }).success).toBe(true);
+    expect(s.safeParse({ action: "identity", mode: "worker_state" }).success).toBe(true);
   });
 });
 

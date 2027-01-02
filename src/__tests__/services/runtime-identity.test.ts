@@ -65,8 +65,10 @@ vi.mock("../../services/workspace-env.js", () => ({
 
 import {
   callRuntimeIdentityProbe,
+  collectRuntimeWorkerState,
   installRuntimeIdentityProbe,
   RUNTIME_IDENTITY_ROUTE,
+  RUNTIME_STATE_NODE,
 } from "../../services/runtime-identity.js";
 
 const jsonResponse = (body: unknown, status = 200) =>
@@ -130,6 +132,87 @@ describe("callRuntimeIdentityProbe", () => {
   });
 });
 
+describe("collectRuntimeWorkerState", () => {
+  const promptResponse = (promptId = "prompt-1") =>
+    jsonResponse({ prompt_id: promptId, number: 1, node_errors: {} });
+  const historyResponse = (promptId: string, entry: unknown) =>
+    jsonResponse({ [promptId]: entry });
+
+  it("posts a one-node MCPProbeRuntimeState workflow and returns the JSON text it produced", async () => {
+    const state = {
+      pid: 4321,
+      thread_ident: 999,
+      thread_name: "Thread-3",
+      probe_version: 2,
+      loader_module: "ComfyUI-HSWQ-Loader-and-Tools.patches.comfy_quant_int8",
+      tls_found: true,
+      scope_active_attr_present: false,
+      scope_active: null,
+      should_inject_int8_conv: false,
+    };
+    hoisted.respond = async (url) => {
+      if (url.endsWith("/prompt")) return promptResponse("prompt-1");
+      if (url.endsWith("/history/prompt-1")) {
+        return historyResponse("prompt-1", {
+          status: { status_str: "success", completed: true },
+          outputs: { "1": { text: [JSON.stringify(state)] } },
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+
+    const out = await collectRuntimeWorkerState(5);
+
+    const promptCall = hoisted.calls.find((c) => c.url.endsWith("/prompt"));
+    expect(promptCall?.method).toBe("POST");
+    const posted = JSON.parse(promptCall?.body ?? "{}");
+    expect(posted.prompt).toEqual({ "1": { class_type: RUNTIME_STATE_NODE, inputs: {} } });
+    expect(out).toMatchObject({
+      ok: true,
+      op: "worker_state",
+      prompt_id: "prompt-1",
+      status: "success",
+      ...state,
+    });
+  });
+
+  it("maps a /prompt rejection (e.g. old companion without the node) to an actionable error", async () => {
+    hoisted.respond = async () =>
+      jsonResponse(
+        { error: { message: "Error when validating prompt" }, node_errors: { "1": { errors: [{ message: "node missing" }] } } },
+        400,
+      );
+    await expect(collectRuntimeWorkerState(5)).rejects.toMatchObject({
+      code: "RUNTIME_IDENTITY_WORKER_STATE_REJECTED",
+    });
+    await expect(collectRuntimeWorkerState(5)).rejects.toThrow(/mode:"install"/);
+  });
+
+  it("throws when the probe prompt finishes with an error status", async () => {
+    hoisted.respond = async (url) => {
+      if (url.endsWith("/prompt")) return promptResponse("prompt-2");
+      if (url.endsWith("/history/prompt-2")) {
+        return historyResponse("prompt-2", { status: { status_str: "error", completed: false }, outputs: {} });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+    await expect(collectRuntimeWorkerState(5)).rejects.toMatchObject({
+      code: "RUNTIME_IDENTITY_WORKER_STATE_ERROR",
+    });
+  });
+
+  it("throws a timeout error when history never reports the result", async () => {
+    hoisted.respond = async (url) => {
+      if (url.endsWith("/prompt")) return promptResponse("prompt-3");
+      if (url.endsWith("/history/prompt-3")) return jsonResponse({});
+      return new Response("unexpected", { status: 500 });
+    };
+    await expect(collectRuntimeWorkerState(0)).rejects.toMatchObject({
+      code: "RUNTIME_IDENTITY_WORKER_STATE_TIMEOUT",
+    });
+  });
+});
+
 describe("installRuntimeIdentityProbe", () => {
   let base: string;
 
@@ -168,15 +251,32 @@ describe("installRuntimeIdentityProbe", () => {
     hoisted.respond = async () => new Response("Not Found", { status: 404 });
     await installRuntimeIdentityProbe();
 
-    hoisted.respond = async () => jsonResponse({ ok: true, op: "list", probe_version: 1, baselines: [] });
+    hoisted.respond = async () => jsonResponse({ ok: true, op: "list", probe_version: 2, baselines: [] });
     const again = await installRuntimeIdentityProbe();
 
     expect(again).toMatchObject({
       installed: false,
       up_to_date: true,
+      bundled_probe_version: 2,
+      probe_loaded: true,
+      loaded_probe_version: 2,
+      restart_required: false,
+    });
+  });
+
+  it("flags a loaded probe with an older version as needing a restart", async () => {
+    mkdirSync(join(base, "custom_nodes"), { recursive: true });
+    hoisted.resolveBase = async () => base;
+    hoisted.respond = async () => jsonResponse({ ok: true, op: "list", probe_version: 1, baselines: [] });
+
+    const out = await installRuntimeIdentityProbe();
+
+    expect(out).toMatchObject({
+      installed: true,
       probe_loaded: true,
       loaded_probe_version: 1,
-      restart_required: false,
+      bundled_probe_version: 2,
+      restart_required: true,
     });
   });
 
