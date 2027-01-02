@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 
-PROBE_VERSION = 3
+PROBE_VERSION = 4
 ROUTE_PATH = "/comfyui_mcp_probe/identity"
 MAX_BASELINES = 64
 DEFAULT_BASELINE = "default"
@@ -433,6 +433,185 @@ def _op_log_capture_stop(_body):
     }
 
 
+# ---------------------------------------------------------------------------
+# Trajectory capture / comparison (Gate C: per-step latent trajectory gate)
+# ---------------------------------------------------------------------------
+
+_TRAJECTORIES = {}
+_MAX_TRAJECTORY_SLOTS = 8
+
+
+def _cos_t(a, b):
+    import torch
+
+    a = a.reshape(1, -1).float()
+    b = b.reshape(1, -1).float()
+    return float(torch.nn.functional.cosine_similarity(a, b, dim=1).item())
+
+
+def _mse_t(a, b):
+    return float((a.float() - b.float()).pow(2).mean().item())
+
+
+def _op_trajectory_status(_body):
+    slots = []
+    for name, entry in _TRAJECTORIES.items():
+        slots.append({
+            "slot": name,
+            "seeds": sorted(entry["seeds"].keys()),
+            "seed_count": len(entry["seeds"]),
+            "steps": entry.get("steps"),
+            "cfg": entry.get("cfg"),
+            "sampler_name": entry.get("sampler_name"),
+            "scheduler": entry.get("scheduler"),
+            "seconds_total": entry.get("seconds_total"),
+            "created_at": entry.get("created_at"),
+        })
+    return {
+        "ok": True,
+        "op": "trajectory_status",
+        "probe_version": PROBE_VERSION,
+        "pid": os.getpid(),
+        "slots": slots,
+    }
+
+
+def _op_trajectory_clear(body):
+    slot = body.get("slot")
+    if slot is None or slot == "" or slot == "all":
+        cleared = sorted(_TRAJECTORIES.keys())
+        _TRAJECTORIES.clear()
+        return {
+            "ok": True,
+            "op": "trajectory_clear",
+            "probe_version": PROBE_VERSION,
+            "pid": os.getpid(),
+            "cleared": cleared,
+        }
+    if not isinstance(slot, str):
+        raise ValueError("slot must be a string")
+    existed = _TRAJECTORIES.pop(slot, None) is not None
+    return {
+        "ok": True,
+        "op": "trajectory_clear",
+        "probe_version": PROBE_VERSION,
+        "pid": os.getpid(),
+        "slot": slot,
+        "existed": existed,
+        "cleared": [slot] if existed else [],
+    }
+
+
+def _op_trajectory_compare(body):
+    ref_name = body.get("reference")
+    cand_name = body.get("candidate")
+    if not isinstance(ref_name, str) or not ref_name:
+        raise ValueError("reference slot name required")
+    if not isinstance(cand_name, str) or not cand_name:
+        raise ValueError("candidate slot name required")
+    ref = _TRAJECTORIES.get(ref_name)
+    cand = _TRAJECTORIES.get(cand_name)
+    if ref is None:
+        raise LookupError("no trajectory slot named %r" % (ref_name,))
+    if cand is None:
+        raise LookupError("no trajectory slot named %r" % (cand_name,))
+    common = sorted(set(ref["seeds"].keys()) & set(cand["seeds"].keys()))
+    requested = body.get("seeds")
+    if requested is not None:
+        if not isinstance(requested, list) or any(
+            isinstance(x, bool) or not isinstance(x, (int, float)) for x in requested
+        ):
+            raise ValueError("seeds must be a list of integers")
+        seeds = [int(x) for x in requested]
+        missing = [s for s in seeds if s not in common]
+        if missing:
+            raise LookupError("seeds missing from both slots: %r" % (missing,))
+    else:
+        seeds = common
+    if not seeds:
+        raise ValueError("no common seeds between reference and candidate slots")
+
+    show_steps = bool(body.get("show_steps"))
+    bifurc_drop = 0.05
+    same_img_cos = 0.98
+    rows = []
+    all_step_cos = []
+    all_x0_cos = []
+    for s in seeds:
+        fr = ref["seeds"][s]
+        cr = cand["seeds"][s]
+        fxs, fx0s, ffinal = fr["xs"], fr["x0s"], fr["final"]
+        nxs, nx0s, nfinal = cr["xs"], cr["x0s"], cr["final"]
+        n_steps = min(len(fxs), len(nxs))
+        step_cos = [_cos_t(fxs[i], nxs[i]) for i in range(n_steps)]
+        n_x0 = min(len(fx0s), len(nx0s))
+        step_x0_cos = [_cos_t(fx0s[i], nx0s[i]) for i in range(n_x0)]
+        all_step_cos.extend(step_cos)
+        all_x0_cos.extend(step_x0_cos)
+        max_drop = 0.0
+        drop_at = 0
+        for i in range(1, n_steps):
+            d = step_cos[i - 1] - step_cos[i]
+            if d > max_drop:
+                max_drop, drop_at = d, i
+        fin_cos = _cos_t(ffinal, nfinal)
+        fin_mse = _mse_t(ffinal, nfinal)
+        x0_cos_last = _cos_t(fx0s[-1], nx0s[-1]) if fx0s and nx0s else None
+        if max_drop > bifurc_drop:
+            verdict = "bifurcated @step %d" % (drop_at,)
+        elif fin_cos >= same_img_cos:
+            verdict = "same-image"
+        else:
+            verdict = "drifted (different image)"
+        row = {
+            "seed": s,
+            "final_cos": fin_cos,
+            "final_mse": fin_mse,
+            "x0_cos": x0_cos_last,
+            "max_step_drop": max_drop,
+            "drop_at": drop_at,
+            "steps": n_steps,
+            "verdict": verdict,
+        }
+        if show_steps:
+            row["per_step"] = [
+                {
+                    "step": i + 1,
+                    "x_cos": step_cos[i],
+                    "x_mse": _mse_t(fxs[i], nxs[i]),
+                    "x0_cos": step_x0_cos[i] if i < len(step_x0_cos) else None,
+                }
+                for i in range(n_steps)
+            ]
+        rows.append(row)
+
+    cos_vals = [r["final_cos"] for r in rows]
+    mean_cos = sum(cos_vals) / len(cos_vals)
+    n_bif = sum(1 for r in rows if r["verdict"].startswith("bifurcated"))
+    n_same = sum(1 for r in rows if r["verdict"] == "same-image")
+    return {
+        "ok": True,
+        "op": "trajectory_compare",
+        "probe_version": PROBE_VERSION,
+        "pid": os.getpid(),
+        "reference": ref_name,
+        "candidate": cand_name,
+        "seed_count": len(rows),
+        "final_cosine": {"min": min(cos_vals), "mean": mean_cos, "max": max(cos_vals)},
+        "same_image_seeds": n_same,
+        "bifurcated_seeds": n_bif,
+        "mean_x_cos": (sum(all_step_cos) / len(all_step_cos)) if all_step_cos else None,
+        "mean_x0_cos": (sum(all_x0_cos) / len(all_x0_cos)) if all_x0_cos else None,
+        "thresholds": {
+            "same_image_cos": same_img_cos,
+            "bifurc_drop": bifurc_drop,
+            "gate_mean_final_cosine_min": 0.95,
+        },
+        "pass_condition": bool(mean_cos >= 0.95 and n_bif == 0),
+        "seeds": rows,
+    }
+
+
 _OPS = {
     "snapshot": _op_snapshot,
     "baseline": _op_baseline,
@@ -441,6 +620,9 @@ _OPS = {
     "clear": _op_clear,
     "log_capture_start": _op_log_capture_start,
     "log_capture_stop": _op_log_capture_stop,
+    "trajectory_status": _op_trajectory_status,
+    "trajectory_compare": _op_trajectory_compare,
+    "trajectory_clear": _op_trajectory_clear,
 }
 
 
@@ -732,6 +914,138 @@ class MCPProbeModelInspect:
 
 
 # ---------------------------------------------------------------------------
+# Trajectory sampler node (Gate C: per-step latent capture for 25 seeds)
+# ---------------------------------------------------------------------------
+
+class MCPProbeTrajectorySampler:
+    """Run comfy.sample.sample over one or more seeds with a per-step callback.
+
+    Stores per-seed per-step latent x and x0 tensors plus the final sample in
+    the probe process under `slot`, for later `trajectory_compare` against
+    another slot. Returns the final latent of `image_seed` (or the first seed)
+    and a JSON summary.
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "positive": ("CONDITIONING",),
+                "negative": ("CONDITIONING",),
+                "latent_image": ("LATENT",),
+                "seeds": ("STRING", {"default": "42", "multiline": False}),
+                "steps": ("INT", {"default": 25, "min": 1, "max": 10000}),
+                "cfg": ("FLOAT", {"default": 7.0, "min": 0.0, "max": 100.0, "step": 0.1}),
+                "sampler_name": ("STRING", {"default": "dpmpp_2m"}),
+                "scheduler": ("STRING", {"default": "karras"}),
+                "slot": ("STRING", {"default": "run"}),
+            },
+            "optional": {
+                "denoise": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "image_seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
+                "disable_pbar": ("BOOLEAN", {"default": True}),
+            },
+        }
+
+    RETURN_TYPES = ("LATENT", "STRING")
+    RETURN_NAMES = ("final_latent", "summary_json")
+    FUNCTION = "run"
+    OUTPUT_NODE = True
+    CATEGORY = "MCP Probe"
+    DESCRIPTION = (
+        "Samples the given MODEL with comfy.sample.sample for each seed in the "
+        "comma-separated `seeds` list, recording per-step latent x and x0 in the "
+        "probe's in-process trajectory store under `slot`. Returns the final "
+        "latent of image_seed (or the first seed) and a JSON summary. Use with "
+        "get_system_stats action:\"identity\" mode:\"trajectory_compare\"."
+    )
+
+    def run(self, model, positive, negative, latent_image, seeds, steps, cfg,
+            sampler_name, scheduler, slot, denoise=1.0, image_seed=0,
+            disable_pbar=True):
+        import time
+
+        import torch
+
+        import comfy.sample as comfy_sample
+
+        seed_list = [int(x) for x in str(seeds).replace(" ", "").split(",") if x.strip()]
+        if not seed_list:
+            raise ValueError("seeds must be a non-empty comma-separated integer list")
+        if not isinstance(slot, str) or not slot.strip():
+            raise ValueError("slot must be a non-empty string")
+        slot = slot.strip()
+
+        latent_samples = latent_image["samples"]
+        fixed = comfy_sample.fix_empty_latent_channels(
+            model, latent_samples, latent_image.get("downscale_ratio_spacial"), None
+        )
+
+        slots_map = {}
+        seconds_by_seed = {}
+        started = time.perf_counter()
+        chosen = int(image_seed) if int(image_seed) in seed_list else seed_list[0]
+        chosen_final = None
+        for s in seed_list:
+            noise = comfy_sample.prepare_noise(fixed, s, None)
+            xs = []
+            x0s = []
+
+            def _cb(step, x0, x, total_steps):
+                xs.append(x.detach().to(torch.float32).cpu())
+                x0s.append(x0.detach().to(torch.float32).cpu())
+
+            t0 = time.perf_counter()
+            samples = comfy_sample.sample(
+                model, noise, int(steps), float(cfg), str(sampler_name), str(scheduler),
+                positive, negative, fixed, denoise=float(denoise), disable_noise=False,
+                start_step=None, last_step=None, force_full_denoise=False,
+                noise_mask=None, callback=_cb, disable_pbar=bool(disable_pbar), seed=s,
+            )
+            seconds_by_seed[s] = time.perf_counter() - t0
+            final_cpu = samples.detach().to(torch.float32).cpu()
+            slots_map[s] = {"xs": xs, "x0s": x0s, "final": final_cpu}
+            if s == chosen:
+                chosen_final = samples
+        elapsed = time.perf_counter() - started
+
+        if slot not in _TRAJECTORIES and len(_TRAJECTORIES) >= _MAX_TRAJECTORY_SLOTS:
+            _TRAJECTORIES.pop(next(iter(_TRAJECTORIES)))
+        _TRAJECTORIES[slot] = {
+            "created_at": time.time(),
+            "seeds": slots_map,
+            "steps": int(steps),
+            "cfg": float(cfg),
+            "sampler_name": str(sampler_name),
+            "scheduler": str(scheduler),
+            "denoise": float(denoise),
+            "seconds_total": elapsed,
+            "seconds_per_seed": seconds_by_seed,
+        }
+
+        summary = {
+            "pid": os.getpid(),
+            "thread_ident": threading.get_ident(),
+            "thread_name": threading.current_thread().name,
+            "probe_version": PROBE_VERSION,
+            "slot": slot,
+            "seeds": seed_list,
+            "steps": int(steps),
+            "cfg": float(cfg),
+            "sampler_name": str(sampler_name),
+            "scheduler": str(scheduler),
+            "denoise": float(denoise),
+            "seconds_total": elapsed,
+            "seconds_per_seed": {str(k): v for k, v in seconds_by_seed.items()},
+            "image_seed": chosen,
+            "step_counts": {str(s): len(slots_map[s]["xs"]) for s in seed_list},
+        }
+        text_out = json.dumps(summary, ensure_ascii=False)
+        return {"ui": {"text": (text_out,)}, "result": ({"samples": chosen_final}, text_out)}
+
+
+# ---------------------------------------------------------------------------
 # Route registration
 # ---------------------------------------------------------------------------
 
@@ -777,10 +1091,12 @@ def _register_routes():
 NODE_CLASS_MAPPINGS = {
     "MCPProbeRuntimeState": MCPProbeRuntimeState,
     "MCPProbeModelInspect": MCPProbeModelInspect,
+    "MCPProbeTrajectorySampler": MCPProbeTrajectorySampler,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "MCPProbeRuntimeState": "MCP Probe Runtime State",
     "MCPProbeModelInspect": "MCP Probe Model Inspect",
+    "MCPProbeTrajectorySampler": "MCP Probe Trajectory Sampler",
 }
 
 _register_routes()

@@ -109,6 +109,7 @@ describe("get_system_stats registration", () => {
     };
     expect(Object.keys(json.properties ?? {}).sort()).toEqual([
       "action",
+      "candidate",
       "include_progress",
       "keyword",
       "max_lines",
@@ -116,6 +117,10 @@ describe("get_system_stats registration", () => {
       "model_categories",
       "name",
       "recent_errors",
+      "reference",
+      "seeds",
+      "show_steps",
+      "slot",
       "source",
       "targets",
     ]);
@@ -284,6 +289,28 @@ describe('action:"identity" forwards to the runtime identity probe', () => {
     expect(s.safeParse({ action: "identity", mode: "worker_state" }).success).toBe(true);
     expect(s.safeParse({ action: "identity", mode: "log_capture_start" }).success).toBe(true);
     expect(s.safeParse({ action: "identity", mode: "log_capture_stop" }).success).toBe(true);
+    expect(s.safeParse({ action: "identity", mode: "trajectory_status" }).success).toBe(true);
+    expect(s.safeParse({ action: "identity", mode: "trajectory_compare" }).success).toBe(true);
+    expect(s.safeParse({ action: "identity", mode: "trajectory_clear" }).success).toBe(true);
+  });
+
+  it("trajectory_compare forwards reference, candidate, seeds and show_steps to the probe route", async () => {
+    mocks.callRuntimeIdentityProbe.mockResolvedValueOnce({ ok: true, op: "trajectory_compare" });
+    await call({
+      action: "identity",
+      mode: "trajectory_compare",
+      reference: "fp16",
+      candidate: "int8",
+      seeds: [42, 137],
+      show_steps: true,
+    });
+    expect(mocks.callRuntimeIdentityProbe).toHaveBeenCalledWith({
+      op: "trajectory_compare",
+      reference: "fp16",
+      candidate: "int8",
+      seeds: [42, 137],
+      show_steps: true,
+    });
   });
 });
 
